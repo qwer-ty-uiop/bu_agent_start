@@ -17,6 +17,7 @@ from bu_agent_sdk.agent import (
     ToolCallEvent,
     ToolResultEvent,
 )
+from bu_agent_sdk.skills import SkillCatalog, load_skill
 from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.key_binding import KeyBindings
 from rich.console import Console
@@ -94,16 +95,20 @@ class ClaudeCodeCLI:
     COLOR_THINKING = "dim cyan"
     COLOR_FINAL = "bold green"
 
-    def __init__(self, agent: Agent, context: SandboxContext):
+    def __init__(
+        self, agent: Agent, context: SandboxContext, catalog: SkillCatalog | None = None
+    ):
         """Initialize CLI with pre-configured agent and context.
 
         Args:
             agent: Configured Agent instance
             context: SandboxContext for the session
+            catalog: Discovered skills catalog for explicit /skill-name selection
         """
         self._console = Console()
         self._agent = agent
         self._ctx = context
+        self._catalog = catalog or SkillCatalog()
         self._step_number = 0
         self._loading: _LoadingIndicator | None = None
 
@@ -136,7 +141,9 @@ class ClaudeCodeCLI:
         self._console.print()
         self._console.print(f"[dim]Working directory:[/] {self._ctx.working_dir}")
         self._console.print(f"[dim]Model:[/] {self._agent.llm.model}")
-        self._console.print(f"[dim]Tools:[/] bash, read, write, edit, glob, grep, todos")
+        self._console.print(f"[dim]Tools:[/] bash, read, write, edit, delete, move, glob, grep, skill_load, todos")
+        skills = ", ".join(self._catalog.names()) or "(none)"
+        self._console.print(f"[dim]Skills:[/] {skills}")
         self._console.print()
 
     def _print_help(self):
@@ -148,6 +155,7 @@ class ClaudeCodeCLI:
   [blue]exit[/blue]          - Exit the CLI
   [blue]pwd[/blue]           - Print current working directory
   [blue]ls [path][/blue]     - List files in directory (AI can do this too)
+  [blue]/skill [req][/blue]  - Use a named skill (e.g. /project-analysis 整理项目)
 
 [bold cyan]Available Tools (for AI):[/bold cyan]
 
@@ -285,6 +293,22 @@ class ClaudeCodeCLI:
 
             if user_input.lower() == "pwd":
                 self._console.print(f"Current directory: {self._ctx.working_dir}")
+                continue
+
+            if user_input.startswith("/"):
+                parts = user_input[1:].split(None, 1)
+                skill_name = parts[0] if parts else ""
+                request = parts[1].strip() if len(parts) > 1 else ""
+                body = load_skill(self._catalog, skill_name)
+                if body.startswith("Unknown skill "):
+                    self._console.print(f"[{self.COLOR_ERROR}]{body}[/]")
+                    continue
+                message = (
+                    f"Use the '{skill_name}' skill to fulfill the request.\n\n"
+                    f"{body}\n\n"
+                    f"User request: {request or 'Follow the skill instructions.'}"
+                )
+                await self._run_agent(message)
                 continue
 
             # Run agent

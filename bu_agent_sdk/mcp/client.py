@@ -32,6 +32,7 @@ CLIENT_INFO = {"name": "bu-agent-cli", "version": "0.1.0"}
 MAX_TOOL_PAGES = 100
 MAX_TOOLS_PER_SERVER = 500
 MAX_TOOL_RESULT_CHARS = 12000
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _CLOSE_TIMEOUT = 3.0
 _RESERVED_HEADERS = {"content-type", "accept", "mcp-session-id", "mcp-protocol-version"}
 _NO_MATCH = object()
@@ -480,7 +481,7 @@ class StreamableHttpClient:
                 )
 
             if not expect_response:
-                raw = await response.aread()
+                raw = await self._read_limited_body(response, operation)
                 if raw and content_type == "application/json":
                     try:
                         message = json.loads(raw.decode("utf-8"))
@@ -495,7 +496,7 @@ class StreamableHttpClient:
             if content_type == "text/event-stream":
                 return await self._read_sse_response(response, request_id, operation)
 
-            raw = await response.aread()
+            raw = await self._read_limited_body(response, operation)
             if not raw:
                 raise McpProtocolError(
                     f"MCP server '{self.name}' returned an empty response "
@@ -515,30 +516,80 @@ class StreamableHttpClient:
                 )
             return outcome
 
+    async def _read_limited_body(
+        self, response: httpx.Response, operation: str
+    ) -> bytes:
+        """Read a JSON response body, refusing bodies above MAX_RESPONSE_BYTES."""
+        declared = response.headers.get("content-length")
+        if declared:
+            try:
+                if int(declared) > MAX_RESPONSE_BYTES:
+                    raise McpProtocolError(
+                        f"MCP server '{self.name}' response exceeded "
+                        f"{MAX_RESPONSE_BYTES} bytes during {operation}."
+                    )
+            except ValueError:
+                pass
+        buffer = bytearray()
+        async for chunk in response.aiter_bytes():
+            buffer.extend(chunk)
+            if len(buffer) > MAX_RESPONSE_BYTES:
+                raise McpProtocolError(
+                    f"MCP server '{self.name}' response exceeded "
+                    f"{MAX_RESPONSE_BYTES} bytes during {operation}."
+                )
+        return bytes(buffer)
+
     async def _read_sse_response(
         self, response: httpx.Response, request_id: Any, operation: str
     ) -> Any:
         data_lines: list[str] = []
-        async for raw_line in response.aiter_lines():
-            line = raw_line.rstrip("\r")
+        buffer = bytearray()
+        received = 0
+
+        async def handle_line(line: str) -> Any:
             if line == "":
                 if data_lines:
                     event_text = "\n".join(data_lines)
                     data_lines.clear()
-                    outcome = await self._dispatch_sse_event(event_text, request_id, operation)
-                    if outcome is not _NO_MATCH:
-                        return outcome
-                continue
+                    return await self._dispatch_sse_event(event_text, request_id, operation)
+                return _NO_MATCH
             if line.startswith(":"):
-                continue
+                return _NO_MATCH
             field, separator, value = line.partition(":")
             if field != "data":
-                continue
+                return _NO_MATCH
             if separator and value.startswith(" "):
                 value = value[1:]
             data_lines.append(value)
+            return _NO_MATCH
+
+        async for chunk in response.aiter_bytes():
+            received += len(chunk)
+            if received > MAX_RESPONSE_BYTES:
+                raise McpProtocolError(
+                    f"MCP server '{self.name}' SSE response exceeded "
+                    f"{MAX_RESPONSE_BYTES} bytes during {operation}."
+                )
+            buffer.extend(chunk)
+            while True:
+                newline = buffer.find(b"\n")
+                if newline == -1:
+                    break
+                raw_line = bytes(buffer[:newline])
+                del buffer[: newline + 1]
+                line = raw_line.rstrip(b"\r").decode("utf-8", "replace")
+                outcome = await handle_line(line)
+                if outcome is not _NO_MATCH:
+                    return outcome
+        if buffer:
+            line = bytes(buffer).rstrip(b"\r").decode("utf-8", "replace")
+            outcome = await handle_line(line)
+            if outcome is not _NO_MATCH:
+                return outcome
         if data_lines:
             event_text = "\n".join(data_lines)
+            data_lines.clear()
             outcome = await self._dispatch_sse_event(event_text, request_id, operation)
             if outcome is not _NO_MATCH:
                 return outcome

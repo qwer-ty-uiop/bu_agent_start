@@ -31,7 +31,7 @@ def _summarize(todos: list[dict]) -> str:
     )
 
 
-@tool("Read current todo list with progress summary")
+@tool("Read current todo list with progress summary", supports_parallel=True)
 async def todo_read(
     ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],
 ) -> str:

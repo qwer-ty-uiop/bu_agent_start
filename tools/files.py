@@ -112,7 +112,7 @@ def _read_text_file(file_path: str, path: Path, offset: int, limit: int) -> str:
     return _format_read(file_path, start, end, total, lines[start:end], encoding)
 
 
-@tool("Read a numbered line range from a file; locate with grep/glob_search first")
+@tool("Read a numbered line range from a file; locate with grep/glob_search first", supports_parallel=True)
 async def read(
     file_path: str,
     ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],

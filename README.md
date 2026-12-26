@@ -61,16 +61,17 @@ python main.py --root-dir ./workspace --mcp-config .\mcp_servers.json  # 指定 
 - `delete` / `move`：删除单个文件，或在沙盒内移动/重命名文件；不处理目录，目标已存在时 `move` 默认拒绝（可传 `overwrite=True`）。
 - `bash`：分别返回退出码、STDOUT、STDERR，支持 `timeout`、`yield_time` 与 `max_output_chars`，输出头尾保留并自动检测编码；超过 `yield_time` 仍在运行的命令转入后台并返回 `session_id`。
 - `bash_poll`：按 `session_id` 获取后台命令的新输出与状态，传 `cancel=True` 终止进程。
-- `skill_load`：按技能名加载 `SKILL.md`（省略 `resource`），或传相对路径读取 `templates/`、`references/` 等附属资源；路径限制在该技能目录内。正文超过 12000 字符时按行返回首批内容并给出下一 `offset` 续读提示（`offset` 从 1 开始），无需依赖 `read`，沙盒外的内置 Skill 也能完整读取。
+- `skill_load`：按技能名加载 `SKILL.md`（省略 `resource`），或传相对路径读取 `templates/`、`references/` 等附属资源；路径限制在该技能目录内。正文超过 12000 字符时按行返回首批内容并给出下一 `offset` 续读提示（`offset` 从 1 开始）；单行本身超过一页时用 `char_offset` 在该行内继续，直到整行读完。无需依赖 `read`，沙盒外的内置 Skill 也能完整读取。
 - `todo_read` / `todo_write` / `done`：待办项需包含 `content`、`status`（`pending`/`in_progress`/`completed`，最多一项进行中）、`activeForm`，非法数据整批拒绝；`done` 汇总已完成与仍待处理的事项。
 
 ### 性能要点
 
-- **搜索遍历**：`glob_search` / `grep` 使用 `os.scandir` 遍历并在下探前剪枝 `.git`、`__pycache__`；遍历结果自带相对路径，匹配与输出阶段不再为每个文件创建 `Path` 对象或调用 `relative_to()`（这是此前 glob/grep 的主要 Python 开销之一）。
-- **grep 执行**：小文件读取与匹配通过共享线程池并发；无正则元字符的查询走字面量子串快速路径；正则查询先做整文件预过滤再逐行匹配；二进制文件在读取前用 64KB 采样快速拒绝，避免昂贵的编码检测。扫描阶段只返回轻量的命中行号与匹配列区间，最终只为 `offset`/`limit` 选中的那一页生成片段文本，页码之外的命中只计数不格式化；片段直接复用匹配区间，不再对命中行二次执行正则搜索（仿 Codex 的按需计算/只物化 Top-N 结果）。
+- **搜索遍历**：`glob_search` / `grep` 使用 `os.scandir` 遍历并在下探前剪枝 `.git`、`__pycache__`；遍历结果自带相对路径，匹配与输出阶段不再为每个文件创建 `Path` 对象或调用 `relative_to()`（这是此前 glob/grep 的主要 Python 开销之一）。符号链接（文件和目录）不会被跟随，避免读取工作区外的目标。
+- **grep 执行**：小文件读取与匹配通过共享线程池并发；无正则元字符的查询走字面量子串快速路径；正则查询先做整文件预过滤再逐行匹配；二进制文件在读取前用 64KB 采样快速拒绝，避免昂贵的编码检测。线程池同时最多保留有界数量的在途任务（按输入顺序取回结果），大仓库不会一次性提交全部文件。扫描阶段只返回轻量的命中行号与匹配列区间，最终只为 `offset`/`limit` 选中的那一页生成片段文本，页码之外的命中只计数不格式化；片段直接复用匹配区间，不再对命中行二次执行正则搜索（仿 Codex 的按需计算/只物化 Top-N 结果）。
 - **read 执行**：纯 LF 的 UTF-8 文件按 `offset` 从较近的一端切片，不构造整份行列表；CRLF / 特殊分隔符文件保持 `splitlines()` 语义；小文件同步读取，大文件放到线程池执行；`read_text_safe` 直接接受字符串路径并 `open()`，避免逐文件构造 `Path`。
 - **edit 执行**：用 `str.count` 统计匹配次数、只计算需要展示的行号；diff 仅比较改动附近的一小段并修正 hunk 行号，不再对整份大文件做序列比较；LF 文件跳过换行归一化与多趟换行统计的快速路径。
 - **工具框架**：`@tool` 在构造时缓存函数签名与类型注解，每次调用不再重复执行 `inspect.signature` / `get_type_hints`；文件与搜索类阻塞操作通过 `asyncio.to_thread` 执行，使同一轮的多个工具调用可以并发运行。
+- **并发写安全**：同一轮的多个工具调用仍会并发执行，但按工具声明区分共享/独占：`read`、`glob_search`、`grep`、`skill_load`、`todo_read` 只读，可彼此并行；`write`、`edit`、`delete`、`move`、`bash` 和 MCP 工具默认独占执行，独占期间不运行其他工具，因此并发编辑同一文件不会丢更新。门控只在当前进程内生效，不锁文件或目录，不影响其他进程或客户端。
 
 ## Skill 系统
 
@@ -198,14 +199,15 @@ python servers/db_mcp_server.py --database-url sqlite:///./data/app.db
 
 欢迎面板会显示 `MCP: db (3 tools)`，模型可用 `mcp__db__list_tables`、`mcp__db__describe_table`、`mcp__db__query`。例如可以说：“先看看数据库里有哪些表，再帮我统计每个用户的订单数和总金额。”
 
-- **只读限制**：只允许单条 `SELECT` 或 `WITH ... SELECT`；写操作、DDL、多语句、`SELECT ... INTO`、`PRAGMA` 等会在发送到数据库前被拒绝（校验忽略字符串和注释中的内容）。
-- **结果与错误**：`query` 返回 `columns`、`rows`、`row_count`、`truncated`；数据库报错作为工具错误返回给模型，密码在错误信息中脱敏。
-- **安全建议**：请使用只有 `SELECT` 权限的数据库账号（纵深防御）；该服务无鉴权，默认只监听 `127.0.0.1`，不要把端口直接暴露到公网；查询没有数据库侧超时，需要时请在数据库端配置 statement timeout。
+- **只读限制**：`query` 只支持标准 SQL（单条 `SELECT` 或 `WITH ... SELECT`），不解析数据库方言扩展；常见的写操作、DDL、多语句、`SELECT ... INTO` 等会在发送前被拒绝。真正的安全边界在数据库会话层：SQLite 设置 `PRAGMA query_only=ON`，PostgreSQL 设置会话只读事务，MySQL/MariaDB 设置 `SET SESSION TRANSACTION READ ONLY`，每次请求结束回滚；没有会话级只读开关的方言（如 SQL Server、Oracle）启动时会提示改用只有 `SELECT` 权限的账号。
+- **结果与错误**：`query` 返回 `columns`、`rows`、`row_count`、`truncated` 和 `truncated_reason`（达到行数 `limit` 为 `"limit"`，达到结果大小预算为 `"size"`）；单个字段超过 4096 字符会截断并标注，整份结果超过 200 KB 停止取行。数据库报错作为工具错误返回给模型，密码在错误信息中脱敏。
+- **资源限制**：最多 8 个查询并发（超出时提示服务繁忙），查询超时约 10 秒（PostgreSQL/MySQL/MariaDB 用语句超时，SQLite 用进度回调中断）。
+- **安全建议**：请使用只有 `SELECT` 权限的数据库账号（纵深防御）；该服务无鉴权，默认只监听 `127.0.0.1`，不要把端口直接暴露到公网。
 
 ### 行为说明
 
 - **工具发现与命名**：连接后调用 `tools/list`（支持 `nextCursor` 分页），将注册名统一为 `mcp__<server>__<tool>`（清理非法字符并限制在 64 字符内，冲突时追加哈希）；工具描述注明来源，参数 Schema 原样使用服务端 `inputSchema`，并设置 `strict=False` 以保留可选参数。
-- **调用与结果**：模型调用工具时发起 `tools/call`，把 `content` 中的文本、资源链接、内嵌资源转为文字（图片/音频/二进制资源给出类型与大小说明，无 `content` 时回退 `structuredContent`），超过 12000 字符时保留头尾并标注省略量；`isError: true` 作为工具错误返回给模型，使其能根据错误信息调整。
+- **调用与结果**：模型调用工具时发起 `tools/call`，把 `content` 中的文本、资源链接、内嵌资源转为文字（图片/音频/二进制资源给出类型与大小说明，无 `content` 时回退 `structuredContent`），超过 12000 字符时保留头尾并标注省略量；单个 HTTP 响应体（JSON 或 SSE）超过 2 MB 会中止读取并按协议错误处理；`isError: true` 作为工具错误返回给模型，使其能根据错误信息调整。
 - **错误处理**：启动时并发连接各服务，每个服务独立捕获连接失败、超时和协议错误；工具调用超时或服务不可用时，错误会作为 `ToolMessage(is_error=True)` 回到模型，其他工具继续可用。不会自动重试工具调用，避免重复执行有副作用的操作。
 - **资源释放**：程序退出时对带 `Mcp-Session-Id` 的会话发送 `DELETE` 终止（best effort），并关闭 HTTP 客户端；在 `main.py` 的 `finally` 中执行。
 - **协议范围**：覆盖工具调用所需的 Streamable HTTP 子集（POST JSON-RPC、JSON 或 SSE 响应、会话与协议版本请求头、`tools/list`、`tools/call`、`DELETE`）。暂不包含 GET 服务端主动流、客户端主动 `ping` 探活、sampling/elicitation、resources/prompts 以及 `tools/list_changed` 动态刷新。

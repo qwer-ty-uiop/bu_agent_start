@@ -3,6 +3,7 @@
 import asyncio
 import os
 import re
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
@@ -105,7 +106,11 @@ def _compile_glob(pattern: str) -> re.Pattern[str]:
 
 
 def _walk_files(root: Path):
-    """Yield (full_path, posix_relative_path), pruning noise directories before descent."""
+    """Yield (full_path, posix_relative_path), pruning noise directories before descent.
+
+    Directory and file symlinks are not followed, so links pointing outside
+    the sandbox are never read by glob/grep.
+    """
     stack: list[tuple[str, str]] = [(str(root), "")]
     while stack:
         dirpath, prefix = stack.pop()
@@ -122,7 +127,7 @@ def _walk_files(root: Path):
             try:
                 if entry.is_dir(follow_symlinks=False):
                     subdirs.append((entry.path, f"{prefix}{name}/"))
-                elif entry.is_file(follow_symlinks=True):
+                elif entry.is_file(follow_symlinks=False):
                     yield entry.path, prefix + name
             except OSError:
                 continue
@@ -178,7 +183,7 @@ def _glob_search_sync(
     return f"{header}\n{body}"
 
 
-@tool("Find files matching a glob pattern; returns sorted, paginated results")
+@tool("Find files matching a glob pattern; returns sorted, paginated results", supports_parallel=True)
 async def glob_search(
     pattern: str,
     ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],
@@ -313,6 +318,34 @@ def _grep_file(
     return entries, None
 
 
+def _bounded_pool_map(pool: ThreadPoolExecutor, fn, items, max_in_flight: int):
+    """Map fn over items with a bounded number of in-flight futures.
+
+    Yields results in input order while keeping at most ``max_in_flight``
+    submitted-but-unconsumed tasks, so huge repositories do not queue one
+    future per file up front.
+    """
+    iterator = iter(items)
+    pending: deque = deque()
+
+    def submit_next() -> bool:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            return False
+        pending.append(pool.submit(fn, item))
+        return True
+
+    for _ in range(max(1, max_in_flight)):
+        if not submit_next():
+            break
+    while pending:
+        future = pending.popleft()
+        result = future.result()
+        submit_next()
+        yield result
+
+
 def _grep_sync(
     pattern: str,
     search_path: Path,
@@ -370,7 +403,9 @@ def _grep_sync(
         return rel_path, entries, skipped_entry
 
     if len(files) >= _GREP_PARALLEL_THRESHOLD:
-        outcomes = _GREP_POOL.map(process, files)
+        outcomes = _bounded_pool_map(
+            _GREP_POOL, process, files, _GREP_MAX_WORKERS * 4
+        )
     else:
         outcomes = (process(item) for item in files)
 
@@ -422,7 +457,7 @@ def _grep_sync(
     return f"Found {total} result line(s) for '{pattern}' (showing {start + 1}-{end})\n{body}"
 
 
-@tool("Search file contents with regex; reports skipped files and match windows")
+@tool("Search file contents with regex; reports skipped files and match windows", supports_parallel=True)
 async def grep(
     pattern: str,
     ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],

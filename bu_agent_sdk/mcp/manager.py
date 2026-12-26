@@ -114,8 +114,23 @@ class McpManager:
         if self._connected:
             return
         self._connected = True
-        states = await asyncio.gather(*(self._connect_one(cfg) for cfg in self._servers))
-        self._states = list(states)
+        # Register every state/client before awaiting so cancellation during
+        # startup can still close all opened clients in aclose().
+        self._states = []
+        for cfg in self._servers:
+            state = McpServerState(config=cfg)
+            state.client = StreamableHttpClient(
+                cfg.name,
+                cfg.url,
+                headers=cfg.headers,
+                timeout=cfg.timeout,
+            )
+            self._states.append(state)
+        try:
+            await asyncio.gather(*(self._connect_one(state) for state in self._states))
+        except BaseException:
+            await self.aclose()
+            raise
 
         used_names: set[str] = set()
         tools: list[Tool] = []
@@ -134,34 +149,38 @@ class McpManager:
                 )
         self._tools = tools
 
-    async def _connect_one(self, config: McpServerConfig) -> McpServerState:
-        state = McpServerState(config=config)
-        client = StreamableHttpClient(
-            config.name,
-            config.url,
-            headers=config.headers,
-            timeout=config.timeout,
-        )
+    async def _connect_one(self, state: McpServerState) -> None:
+        config = state.config
+        client = state.client
+        if client is None:
+            return
         try:
             await client.connect()
             specs = await client.list_tools()
         except McpError as exc:
-            state.client = None
             self.errors.append(str(exc))
-            await client.aclose()
-            return state
+            await self._discard(state)
+            return
         except Exception as exc:  # noqa: BLE001 - isolate unexpected server issues
-            state.client = None
             self.errors.append(
                 f"MCP server '{config.name}' failed to initialize: "
                 f"{type(exc).__name__}: {exc}"
             )
-            await client.aclose()
-            return state
-        state.client = client
+            await self._discard(state)
+            return
+        except BaseException:
+            await self._discard(state)
+            raise
         state.tools = specs
         state.connected = True
-        return state
+
+    async def _discard(self, state: McpServerState) -> None:
+        """Close and detach a state's client after a failed/cancelled connect."""
+        client = state.client
+        state.client = None
+        state.connected = False
+        if client is not None:
+            await client.aclose()
 
     async def aclose(self) -> None:
         """Terminate MCP sessions and release HTTP connections (best effort)."""

@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_CONFIG_FILENAME = "mcp_servers.json"
@@ -46,17 +46,6 @@ class McpServerConfig:
     url: str
     headers: dict[str, str] = field(default_factory=dict)
     timeout: float = DEFAULT_TIMEOUT
-
-    def safe_url(self) -> str:
-        """Return the URL with credentials and query parameters removed for display."""
-        parts = urlsplit(self.url)
-        host = parts.hostname or ""
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        netloc = host
-        if parts.port is not None:
-            netloc = f"{host}:{parts.port}"
-        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
 @dataclass
@@ -93,21 +82,25 @@ def _expand_env(text: str, *, server: str, field_name: str) -> tuple[str | None,
 
 def _validate_headers(
     raw_headers: Any, *, server: str
-) -> tuple[dict[str, str], list[str]]:
+) -> tuple[dict[str, str], list[str], list[str]]:
+    """Return (headers, errors, warnings).
+
+    Any error makes the server invalid; warnings only drop ignored headers.
+    """
     headers: dict[str, str] = {}
     warnings: list[str] = []
     if raw_headers is None:
-        return headers, warnings
+        return headers, [], warnings
     if not isinstance(raw_headers, dict):
-        return {}, [f"MCP server '{server}': 'headers' must be an object; ignored."]
+        return {}, [f"MCP server '{server}': 'headers' must be an object; server skipped."], warnings
 
     for raw_name, raw_value in raw_headers.items():
         if not isinstance(raw_name, str) or not _HEADER_NAME_PATTERN.match(raw_name):
-            return {}, [f"MCP server '{server}': invalid header name in 'headers'; server skipped."]
+            return {}, [f"MCP server '{server}': invalid header name in 'headers'; server skipped."], warnings
         if not isinstance(raw_value, str):
             return {}, [
                 f"MCP server '{server}': header '{raw_name}' must be a string; server skipped."
-            ]
+            ], warnings
         if raw_name.lower() in {"content-type", "accept", "mcp-session-id", "mcp-protocol-version"}:
             warnings.append(
                 f"MCP server '{server}': header '{raw_name}' is managed by the client and "
@@ -116,14 +109,14 @@ def _validate_headers(
             continue
         value, error = _expand_env(raw_value, server=server, field_name=f"header '{raw_name}'")
         if error:
-            return {}, [error]
+            return {}, [error], warnings
         assert value is not None
         if "\r" in value or "\n" in value:
             return {}, [
                 f"MCP server '{server}': header '{raw_name}' contains a line break; server skipped."
-            ]
+            ], warnings
         headers[raw_name] = value
-    return headers, warnings
+    return headers, [], warnings
 
 
 def _parse_server(name: str, entry: Any) -> tuple[McpServerConfig | None, list[str]]:
@@ -177,13 +170,13 @@ def _parse_server(name: str, entry: Any) -> tuple[McpServerConfig | None, list[s
     else:
         timeout = float(raw_timeout)
 
-    headers, header_warnings = _validate_headers(entry.get("headers"), server=name)
+    headers, header_errors, header_warnings = _validate_headers(
+        entry.get("headers"), server=name
+    )
     warnings.extend(header_warnings)
-    if header_warnings and not headers and entry.get("headers") is not None:
-        # Header validation errors return an empty dict; treat as skip only if the
-        # error message mentions "skipped".
-        if any(w.rstrip().endswith("server skipped.") for w in header_warnings):
-            return None, warnings
+    if header_errors:
+        warnings.extend(header_errors)
+        return None, warnings
 
     return (
         McpServerConfig(name=name, url=url, headers=headers, timeout=timeout),

@@ -58,8 +58,9 @@ import json
 import logging
 import random
 import time
+import weakref
 from collections.abc import AsyncIterator
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -93,6 +94,68 @@ from bu_agent_sdk.llm.views import ChatInvokeCompletion
 from bu_agent_sdk.observability import Laminar, observe
 from bu_agent_sdk.tokens import TokenCost, UsageSummary
 from bu_agent_sdk.tools.decorator import Tool
+
+
+class _ToolGate:
+    """Reader/writer gate for tool execution within one event loop.
+
+    Tools with ``supports_parallel=True`` acquire shared access and may run
+    concurrently with each other. Every other tool acquires exclusive access, so
+    read-modify-write tools (write/edit/delete/move) never overlap with each
+    other or with read tools. The gate lives in-process only; it never locks
+    files or directories, so other processes are unaffected.
+    """
+
+    def __init__(self) -> None:
+        self._condition = asyncio.Condition()
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+
+    @asynccontextmanager
+    async def access(self, *, shared: bool):
+        async with self._condition:
+            if shared:
+                await self._condition.wait_for(
+                    lambda: not self._writer and self._waiting_writers == 0
+                )
+                self._readers += 1
+            else:
+                self._waiting_writers += 1
+                try:
+                    await self._condition.wait_for(
+                        lambda: not self._writer and self._readers == 0
+                    )
+                finally:
+                    self._waiting_writers -= 1
+                    # Wake readers if this writer was cancelled while waiting.
+                    self._condition.notify_all()
+                self._writer = True
+        try:
+            yield
+        finally:
+            async with self._condition:
+                if shared:
+                    self._readers -= 1
+                    if self._readers == 0:
+                        self._condition.notify_all()
+                else:
+                    self._writer = False
+                    self._condition.notify_all()
+
+
+_TOOL_GATES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _ToolGate]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_tool_gate() -> _ToolGate:
+    loop = asyncio.get_running_loop()
+    gate = _TOOL_GATES.get(loop)
+    if gate is None:
+        gate = _ToolGate()
+        _TOOL_GATES[loop] = gate
+    return gate
 
 
 @dataclass
@@ -335,10 +398,13 @@ class Agent:
                 # Parse arguments
                 args = json.loads(tool_call.function.arguments)
 
-                # Execute the tool (with dependency overrides if configured)
-                result = await tool.execute(
-                    _overrides=self.dependency_overrides, **args
-                )
+                # Execute the tool (with dependency overrides if configured).
+                # The gate serializes non-parallel tools against every other
+                # tool so concurrent calls cannot lose file updates.
+                async with _get_tool_gate().access(shared=tool.supports_parallel):
+                    result = await tool.execute(
+                        _overrides=self.dependency_overrides, **args
+                    )
 
                 # Check if the tool is marked as ephemeral (can be bool or int for keep count)
                 is_ephemeral = bool(tool.ephemeral)  # Convert int to bool (2 -> True)

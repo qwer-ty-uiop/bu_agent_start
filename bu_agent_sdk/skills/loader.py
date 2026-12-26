@@ -54,13 +54,19 @@ def resolve_skill_file(
     return info, target, None
 
 
-def _continuation_hint(name: str, resource: str | None, next_offset: int) -> str:
-    if resource is None:
-        return f'call skill_load(name="{name}", offset={next_offset}) to continue'
-    return (
-        f'call skill_load(name="{name}", resource="{resource}", '
-        f"offset={next_offset}) to continue"
-    )
+def _continuation_hint(
+    name: str,
+    resource: str | None,
+    next_offset: int,
+    char_offset: int = 0,
+) -> str:
+    args = [f'name="{name}"']
+    if resource is not None:
+        args.append(f'resource="{resource}"')
+    args.append(f"offset={next_offset}")
+    if char_offset:
+        args.append(f"char_offset={char_offset}")
+    return f"call skill_load({', '.join(args)}) to continue"
 
 
 def load_skill(
@@ -69,11 +75,14 @@ def load_skill(
     resource: str | None = None,
     *,
     offset: int = 1,
+    char_offset: int = 0,
     max_chars: int = MAX_SKILL_CHARS,
 ) -> str:
     """Return the formatted contents of SKILL.md or a supporting resource.
 
-    Long files are paged by line: pass the returned next offset to continue, so
+    Long files are paged by line with ``offset``; when a single line is longer
+    than the page budget, ``char_offset`` resumes inside that line. Pass the
+    values from the returned continuation hint to read the whole file, so
     skills outside the workspace sandbox never need the read tool.
     """
     info, path, error = resolve_skill_file(catalog, name, resource)
@@ -96,7 +105,9 @@ def load_skill(
     rel = path.relative_to(info.root).as_posix()
     if offset < 1:
         return f"Error: offset must be >= 1 (got {offset})."
-    if offset == 1 and len(text) <= max_chars:
+    if char_offset < 0:
+        return f"Error: char_offset must be >= 0 (got {char_offset})."
+    if offset == 1 and char_offset == 0 and len(text) <= max_chars:
         return f"Skill '{name}' / {rel}:\n{text}"
 
     lines = text.splitlines()
@@ -106,38 +117,65 @@ def load_skill(
             f"Line offset {offset} is beyond the end of skill '{name}' "
             f"resource '{rel}' (total {total} lines)."
         )
+    start_line_length = len(lines[offset - 1])
+    if char_offset > 0 and char_offset >= start_line_length:
+        return (
+            f"Character offset {char_offset} is beyond the end of line {offset} "
+            f"in skill '{name}' resource '{rel}' (line length {start_line_length})."
+        )
 
-    start_index = offset - 1
     kept: list[str] = []
     used = 0
-    index = start_index
-    long_line_note = ""
-    while index < total:
-        line = lines[index]
-        cost = len(line) + (1 if kept else 0)
-        if used + cost > max_chars:
-            if not kept:
-                kept.append(line[:max_chars])
-                long_line_note = (
-                    f"... [line truncated: {len(line) - max_chars} chars omitted]"
-                )
-                index += 1
-            break
-        kept.append(line)
-        used += cost
-        index += 1
+    line_no = offset
+    pos = char_offset
+    partial_line_no: int | None = None
+    next_offset: int | None = None
+    next_char = 0
+    while line_no <= total:
+        line = lines[line_no - 1]
+        remaining = line[pos:]
+        separator = 1 if kept else 0
+        cost = separator + len(remaining)
+        if used + cost <= max_chars:
+            kept.append(remaining)
+            used += cost
+            line_no += 1
+            pos = 0
+            continue
+        available = max_chars - used - separator
+        if kept or available <= 0:
+            # Preserve line-based paging: a line that did not fit stays whole
+            # for the next page instead of being split mid-line.
+            next_offset = line_no
+            next_char = 0
+        else:
+            # The very first line of this page is longer than one page:
+            # return a prefix and let char_offset resume inside the line.
+            kept.append(remaining[:available])
+            partial_line_no = line_no
+            next_char = pos + available
+        break
 
-    first_line = offset
-    last_line = offset + len(kept) - 1
+    if partial_line_no is not None:
+        last_line = partial_line_no
+    elif next_offset is not None:
+        last_line = next_offset - 1
+    else:
+        last_line = total
+
     sections = [
-        f"Skill '{name}' / {rel} (lines {first_line}-{last_line} of {total}):",
+        f"Skill '{name}' / {rel} (lines {offset}-{last_line} of {total}):",
         "\n".join(kept),
     ]
-    if long_line_note:
-        sections.append(long_line_note)
-    if index < total:
+    if partial_line_no is not None:
+        remaining_chars = len(lines[partial_line_no - 1]) - next_char
         sections.append(
-            f"... [more: {total - index} line(s) remaining; "
-            f"{_continuation_hint(name, resource, index + 1)}]"
+            f"... [line {partial_line_no} has {remaining_chars} char(s) remaining; "
+            f"{_continuation_hint(name, resource, partial_line_no, next_char)}]"
+        )
+    elif next_offset is not None:
+        sections.append(
+            f"... [more: {total - next_offset + 1} line(s) remaining; "
+            f"{_continuation_hint(name, resource, next_offset)}]"
         )
     return "\n".join(sections)

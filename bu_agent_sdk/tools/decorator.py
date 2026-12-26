@@ -168,6 +168,9 @@ class Tool:
     name: str = field(default="")
     ephemeral: int | bool = False
     """How many outputs to keep in context. False=not ephemeral, True=keep 1, int=keep N."""
+    supports_parallel: bool = False
+    """True when the tool only reads state and may run concurrently with other tools.
+    Tools with False run exclusively (no other tool runs during their execution)."""
     _definition: ToolDefinition | None = field(default=None, repr=False)
     _dependencies: dict[str, Depends] = field(default_factory=dict, repr=False)
     _param_types: dict[str, type] = field(default_factory=dict, repr=False)
@@ -375,6 +378,7 @@ def tool(
     *,
     name: str | None = None,
     ephemeral: int | bool = False,
+    supports_parallel: bool = False,
 ) -> Callable[[Callable[P, Awaitable[T]]], Tool]:
     """
     Decorator to create a tool from an async function.
@@ -410,6 +414,7 @@ def tool(
             description=description,
             name=name or func.__name__,
             ephemeral=ephemeral,
+            supports_parallel=supports_parallel,
         )
 
     return decorator

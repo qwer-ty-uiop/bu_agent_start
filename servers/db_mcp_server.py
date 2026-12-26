@@ -25,14 +25,18 @@ The server listens on http://127.0.0.1:8765/mcp by default. Point
     {"mcpServers": {"db": {"url": "http://127.0.0.1:8765/mcp"}}}
 
 Safety notes:
-- Only single read-only ``SELECT`` / ``WITH ... SELECT`` statements are sent.
-  Write and DDL keywords, multiple statements and ``SELECT ... INTO`` are
-  rejected before execution. Comments and quoted strings/identifiers are
-  ignored by the validator.
-- For defence in depth, connect with a database account that only has SELECT
-  privileges.
-- Query execution has no database-side timeout; a runaway query blocks its
-  request thread. Configure a statement timeout on the database side if needed.
+- The ``query`` tool accepts only a single standard-SQL ``SELECT`` or
+  ``WITH ... SELECT`` statement. Database-specific syntax is not supported.
+  Write/DDL keywords, multiple statements, ``SELECT ... INTO`` and similar
+  constructs are rejected before execution.
+- Read-only enforcement lives in the database session: SQLite sets
+  ``PRAGMA query_only=ON``; PostgreSQL/MySQL/MariaDB start transactions as
+  read-only; other dialects have no session switch and should use a
+  SELECT-only database account. Every request rolls back when done.
+- Use a database account that only has SELECT privileges as a second layer
+  of defence.
+- Row count, field size, total result size, concurrent queries and query
+  duration are bounded.
 """
 
 from __future__ import annotations
@@ -48,7 +52,9 @@ import re
 import secrets
 import sys
 import threading
+import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -80,6 +86,24 @@ DEFAULT_LIMIT = 100
 MAX_LIMIT = 500
 MAX_BODY_BYTES = 2 * 1024 * 1024
 ERROR_TEXT_LIMIT = 1500
+MAX_FIELD_CHARS = 4096
+MAX_RESULT_BYTES = 200 * 1024
+MAX_CONCURRENT_QUERIES = 8
+QUERY_TIMEOUT_SECONDS = 10.0
+
+# Session-level read-only switches. Dialects not listed have no portable
+# session switch; there the SQL validator and a SELECT-only account apply.
+_READ_ONLY_SESSION_STATEMENTS: dict[str, tuple[str, ...]] = {
+    "sqlite": ("PRAGMA query_only = ON",),
+    "postgresql": ("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",),
+    "mysql": ("SET SESSION TRANSACTION READ ONLY",),
+    "mariadb": ("SET SESSION TRANSACTION READ ONLY",),
+}
+_QUERY_TIMEOUT_STATEMENTS: dict[str, str] = {
+    "postgresql": f"SET LOCAL statement_timeout = {int(QUERY_TIMEOUT_SECONDS * 1000)}",
+    "mysql": f"SET SESSION max_execution_time = {int(QUERY_TIMEOUT_SECONDS * 1000)}",
+    "mariadb": f"SET SESSION max_statement_time = {QUERY_TIMEOUT_SECONDS:g}",
+}
 
 _FORBIDDEN_KEYWORDS = (
     "INSERT",
@@ -186,13 +210,14 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="query",
         description=(
-            "Run a single read-only SQL query using standard SQL (SELECT or "
-            "WITH ... SELECT). Use :name placeholders and pass values in "
-            "'params', for example: SELECT id, name FROM users WHERE id = :id "
-            "with params {\"id\": 1}. Returns columns, rows and whether the "
-            "result was truncated at 'limit' rows (default 100, max 500). "
-            "The database is read-only here: data-changing or schema-changing "
-            "statements are rejected."
+            "Run a single read-only SQL query in standard SQL (SELECT or "
+            "WITH ... SELECT); database-specific syntax is not supported. Use "
+            ":name placeholders and pass values in 'params', for example: "
+            "SELECT id, name FROM users WHERE id = :id with params {\"id\": 1}. "
+            "Returns columns, rows, row_count, truncated and truncated_reason "
+            "(row 'limit' default 100 / max 500, or result byte budget). "
+            "The database session is forced read-only and write statements "
+            "are rejected."
         ),
         input_schema={
             "type": "object",
@@ -234,10 +259,10 @@ def _strip_literals_and_comments(sql: str) -> str:
     """Blank out quoted values, quoted identifiers and comments.
 
     The returned string keeps statement punctuation (including semicolons)
-    that appears outside literals/comments. The scanner understands standard
-    single-quoted strings, double-quoted identifiers, MySQL backticks and
-    backslash escapes, SQL Server [bracketed] identifiers, ``--`` / ``#`` line
-    comments and ``/* ... */`` block comments.
+    that appears outside literals/comments. This server targets standard SQL;
+    the scanner tolerates common quoting styles (single/double/backtick/bracket
+    identifiers, -- / # / /* */ comments) so standard string literals and
+    comments are never mistaken for SQL keywords.
     """
     out: list[str] = []
     i = 0
@@ -352,6 +377,97 @@ def validate_read_only_sql(sql: str) -> str:
     return statement
 
 
+def _escape_colons(segment: str) -> str:
+    """Escape ':' as '\\:' for SQLAlchemy text(), leaving already escaped ones."""
+    out: list[str] = []
+    previous = ""
+    for char in segment:
+        if char == ":" and previous != "\\":
+            out.append("\\:")
+        else:
+            out.append(char)
+        previous = char
+    return "".join(out)
+
+
+def _escape_bind_colons(sql: str) -> str:
+    """Protect colons inside string literals, quoted identifiers and comments.
+
+    SQLAlchemy's ``text()`` treats every ``:name`` as a bind parameter, even
+    inside string literals such as ``SELECT ':foo'``. Escaping those colons to
+    ``\\:`` keeps real ``:param`` placeholders in SQL code intact.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        if ch == "-" and nxt == "-":
+            start = i
+            i += 2
+            while i < n and sql[i] not in "\r\n":
+                i += 1
+            out.append(_escape_colons(sql[start:i]))
+            continue
+
+        if ch == "/" and nxt == "*":
+            start = i
+            i += 2
+            while i < n and not (sql[i] == "*" and i + 1 < n and sql[i + 1] == "/"):
+                i += 1
+            if i < n:
+                i += 2
+            out.append(_escape_colons(sql[start:i]))
+            continue
+
+        if ch == "#":
+            start = i
+            i += 1
+            while i < n and sql[i] not in "\r\n":
+                i += 1
+            out.append(_escape_colons(sql[start:i]))
+            continue
+
+        if ch in ("'", '"', "`"):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                current = sql[i]
+                if current == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                if current == "\\" and quote == "'" and i + 1 < n:
+                    i += 2
+                    continue
+                i += 1
+            out.append(_escape_colons(sql[start:i]))
+            continue
+
+        if ch == "[":
+            start = i
+            i += 1
+            while i < n:
+                if sql[i] == "]":
+                    if i + 1 < n and sql[i + 1] == "]":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(_escape_colons(sql[start:i]))
+            continue
+
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _validate_params(value: Any) -> dict[str, Any]:
     if value is None:
         return {}
@@ -405,10 +521,19 @@ def _optional_name(arguments: dict[str, Any], key: str) -> str | None:
 # --------------------------------------------------------------------------- values / errors
 
 
+def _clip_text(text_value: str) -> str:
+    if len(text_value) <= MAX_FIELD_CHARS:
+        return text_value
+    omitted = len(text_value) - MAX_FIELD_CHARS
+    return text_value[:MAX_FIELD_CHARS] + f"... [truncated {omitted} chars]"
+
+
 def _json_value(value: Any) -> Any:
-    """Convert a database value into a JSON-serializable value."""
-    if value is None or isinstance(value, (bool, int, str)):
+    """Convert a database value into a JSON-serializable, size-capped value."""
+    if value is None or isinstance(value, (bool, int)):
         return value
+    if isinstance(value, str):
+        return _clip_text(value)
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
     if isinstance(value, decimal.Decimal):
@@ -416,10 +541,16 @@ def _json_value(value: Any) -> Any:
     if isinstance(value, (dt.datetime, dt.date, dt.time)):
         return value.isoformat()
     if isinstance(value, (bytes, bytearray, memoryview)):
-        return "base64:" + base64.b64encode(bytes(value)).decode("ascii")
+        raw = bytes(value)
+        max_raw_bytes = (MAX_FIELD_CHARS * 3) // 4
+        if len(raw) > max_raw_bytes:
+            encoded = base64.b64encode(raw[:max_raw_bytes]).decode("ascii")
+            omitted = len(raw) - max_raw_bytes
+            return f"base64:{encoded}... [truncated {omitted} bytes]"
+        return "base64:" + base64.b64encode(raw).decode("ascii")
     if isinstance(value, uuid.UUID):
         return str(value)
-    return str(value)
+    return _clip_text(str(value))
 
 
 def _redact(text_value: str, database_url: str, limit: int = ERROR_TEXT_LIMIT) -> str:
@@ -445,15 +576,70 @@ class DatabaseTools:
     def __init__(self, engine: Engine, database_url: str):
         self._engine = engine
         self._database_url = database_url
+        self._query_slots = threading.BoundedSemaphore(MAX_CONCURRENT_QUERIES)
 
     def error_text(self, exc: BaseException) -> str:
         return _redact(str(exc), self._database_url)
+
+    @staticmethod
+    def read_only_supported(dialect_name: str) -> bool:
+        return dialect_name in _READ_ONLY_SESSION_STATEMENTS
+
+    @staticmethod
+    def _apply_read_only(conn) -> None:
+        """Switch the session to read-only and commit the setup transaction.
+
+        Committing keeps session-level settings (PostgreSQL rolls back SET on
+        rollback) and makes the next transaction start read-only.
+        """
+        statements = _READ_ONLY_SESSION_STATEMENTS.get(conn.dialect.name)
+        if not statements:
+            return
+        for statement in statements:
+            conn.exec_driver_sql(statement)
+        conn.commit()
+
+    @contextmanager
+    def _connect(self):
+        with self._engine.connect() as conn:
+            self._apply_read_only(conn)
+            try:
+                yield conn
+            finally:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+    @contextmanager
+    def _query_timeout(self, conn):
+        dialect = conn.dialect.name
+        if dialect == "sqlite":
+            raw = getattr(conn.connection, "dbapi_connection", None)
+            setter = getattr(raw, "set_progress_handler", None)
+            if setter is None:
+                yield
+                return
+            deadline = time.monotonic() + QUERY_TIMEOUT_SECONDS
+            setter(lambda: 1 if time.monotonic() > deadline else 0, 10000)
+            try:
+                yield
+            finally:
+                try:
+                    setter(None, 0)
+                except Exception:
+                    pass
+            return
+        statement = _QUERY_TIMEOUT_STATEMENTS.get(dialect)
+        if statement:
+            conn.exec_driver_sql(statement)
+        yield
 
     def list_tables(self, arguments: dict[str, Any]) -> str:
         _reject_extra_args(arguments, {"schema"})
         schema = _optional_name(arguments, "schema")
         try:
-            with self._engine.connect() as conn:
+            with self._connect() as conn:
                 inspector = inspect(conn)
                 tables = sorted(inspector.get_table_names(schema=schema))
                 try:
@@ -476,7 +662,7 @@ class DatabaseTools:
         schema = _optional_name(arguments, "schema")
 
         try:
-            with self._engine.connect() as conn:
+            with self._connect() as conn:
                 inspector = inspect(conn)
                 table_names = set(inspector.get_table_names(schema=schema))
                 try:
@@ -559,30 +745,52 @@ class DatabaseTools:
         statement = validate_read_only_sql(sql)
         params = _validate_params(arguments.get("params"))
         limit = _validate_limit(arguments.get("limit"))
+        escaped = _escape_bind_colons(statement)
 
+        if not self._query_slots.acquire(timeout=2.0):
+            raise ToolError("Database server is busy with other queries; try again later.")
         try:
-            with self._engine.connect() as conn:
-                result = conn.execute(text(statement), params)
-                if not result.returns_rows:
-                    raise ToolError(
-                        "The statement did not return rows; only SELECT queries are supported."
-                    )
-                columns = list(result.keys())
-                fetched = result.fetchmany(limit + 1)
-        except SQLAlchemyError as exc:
-            raise ToolError(f"Query failed: {self.error_text(exc)}") from None
+            try:
+                with self._connect() as conn:
+                    with self._query_timeout(conn):
+                        result = conn.execute(text(escaped), params)
+                        if not result.returns_rows:
+                            raise ToolError(
+                                "The statement did not return rows; only SELECT queries are supported."
+                            )
+                        columns = list(result.keys())
+                        fetched = result.fetchmany(limit + 1)
+            except SQLAlchemyError as exc:
+                raise ToolError(f"Query failed: {self.error_text(exc)}") from None
+        finally:
+            self._query_slots.release()
 
-        truncated = len(fetched) > limit
-        rows = [
-            [_json_value(value) for value in row]
-            for row in fetched[:limit]
-        ]
+        truncated_by_limit = len(fetched) > limit
+        rows: list[list[Any]] = []
+        truncated_by_size = False
+        budget = MAX_RESULT_BYTES
+        for raw_row in fetched[:limit]:
+            row = [_json_value(value) for value in raw_row]
+            row_bytes = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
+            if row_bytes > budget:
+                truncated_by_size = True
+                break
+            rows.append(row)
+            budget -= row_bytes
+        truncated = truncated_by_limit or truncated_by_size
+        if truncated_by_limit:
+            truncated_reason = "limit"
+        elif truncated_by_size:
+            truncated_reason = "size"
+        else:
+            truncated_reason = None
         return json.dumps(
             {
                 "columns": columns,
                 "rows": rows,
                 "row_count": len(rows),
                 "truncated": truncated,
+                "truncated_reason": truncated_reason,
             },
             ensure_ascii=False,
         )
@@ -665,6 +873,8 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         if content_type:
             self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         for key, value in (headers or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -700,6 +910,8 @@ class McpRequestHandler(BaseHTTPRequestHandler):
     def _check_path(self) -> bool:
         if self._route_path() == self.server.mcp_path:
             return True
+        # A POST body for the wrong path is still unread; do not reuse the socket.
+        self.close_connection = True
         self._send(404, b"Not found", content_type="text/plain; charset=utf-8")
         return False
 
@@ -759,12 +971,23 @@ class McpRequestHandler(BaseHTTPRequestHandler):
         if not self._check_path():
             return
 
+        if self.headers.get("Transfer-Encoding"):
+            # The body is not framed by Content-Length, so it cannot be drained
+            # safely; close the connection after replying.
+            self.close_connection = True
+            self._send_rpc_error(
+                400, None, -32600, "Transfer-Encoding is not supported; send Content-Length."
+            )
+            return
         length_header = self.headers.get("Content-Length")
         try:
             length = int(length_header) if length_header is not None else -1
         except ValueError:
             length = -1
         if length < 0:
+            # The request body length is unknown, so unread bytes could be
+            # misread as the next request on a keep-alive connection.
+            self.close_connection = True
             self._send_rpc_error(400, None, -32600, "Missing or invalid Content-Length header.")
             return
         if length > MAX_BODY_BYTES:
@@ -772,6 +995,10 @@ class McpRequestHandler(BaseHTTPRequestHandler):
             self._send_rpc_error(413, None, -32600, "Request body is too large.")
             return
         raw_body = self.rfile.read(length)
+        if len(raw_body) < length:
+            self.close_connection = True
+            self._send_rpc_error(400, None, -32700, "Incomplete request body.")
+            return
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -986,8 +1213,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        with engine.connect():
-            pass
+        with engine.connect() as conn:
+            DatabaseTools._apply_read_only(conn)
+            read_only_enforced = DatabaseTools.read_only_supported(conn.dialect.name)
+            dialect_name = conn.dialect.name
     except Exception as exc:
         message = _redact(str(exc), database_url)
         print(
@@ -1013,6 +1242,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{SERVER_NAME} {SERVER_VERSION} listening on http://{args.host}:{args.port}{mcp_path}")
     print(f"Database: {display_url(database_url)}")
     print("Tools: list_tables, describe_table, query (read-only)")
+    if read_only_enforced:
+        print(f"Read-only: enforced by database session ({dialect_name})")
+    else:
+        print(
+            f"warning: database dialect '{dialect_name}' has no session-level read-only "
+            "switch; use an account with SELECT privileges only.",
+            file=sys.stderr,
+        )
     sys.stdout.flush()
 
     try:

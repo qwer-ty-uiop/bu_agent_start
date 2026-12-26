@@ -1,46 +1,129 @@
 """Todo management tools."""
 
-from bu_agent_sdk.tools import Depends, tool
-from typing import Annotated
+from typing import Annotated, Literal
 
+from pydantic import BaseModel, Field, ValidationError
+
+from bu_agent_sdk.tools import Depends, tool
 from tools.sandbox import SandboxContext, get_sandbox_context
 
+VALID_STATUSES = ("pending", "in_progress", "completed")
+STATUS_MARKS = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
 
 # Session-scoped todo storage
 _todos: dict[str, list[dict]] = {}
 
 
-@tool("Read current todo list")
+class TodoItem(BaseModel):
+    content: str = Field(min_length=1)
+    status: Literal["pending", "in_progress", "completed"]
+    activeForm: str = Field(min_length=1)
+
+
+def _summarize(todos: list[dict]) -> str:
+    stats = {status: 0 for status in VALID_STATUSES}
+    for item in todos:
+        if isinstance(item, dict) and item.get("status") in stats:
+            stats[item["status"]] += 1
+    return (
+        f"{stats['pending']} pending, {stats['in_progress']} in progress, "
+        f"{stats['completed']} completed"
+    )
+
+
+@tool("Read current todo list with progress summary")
 async def todo_read(
     ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],
 ) -> str:
-    """Get the current todo list."""
+    """Get the current todo list.
+
+    Args:
+        ctx: Sandbox context injected by the framework.
+    """
     todos = _todos.get(ctx.session_id, [])
     if not todos:
         return "Todo list is empty"
-    lines = []
-    for i, t in enumerate(todos, 1):
-        status = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}[t["status"]]
-        lines.append(f"{i}. {status} {t['content']}")
-    return "\n".join(lines)
+    lines = [
+        f"{i}. {STATUS_MARKS.get(t.get('status'), '[?]')} {t.get('content', '<missing content>')}"
+        if isinstance(t, dict)
+        else f"{i}. [?] <invalid item>"
+        for i, t in enumerate(todos, 1)
+    ]
+    return "\n".join(lines) + f"\nProgress: {_summarize(todos)}"
 
 
-@tool("Update the todo list")
+@tool("Validate and update the todo list")
 async def todo_write(
-    todos: list[dict],
+    todos: list[TodoItem],
     ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],
 ) -> str:
-    """Set the todo list. Each item needs: content, status, activeForm"""
-    _todos[ctx.session_id] = todos
-    stats = {
-        "pending": sum(1 for t in todos if t.get("status") == "pending"),
-        "in_progress": sum(1 for t in todos if t.get("status") == "in_progress"),
-        "completed": sum(1 for t in todos if t.get("status") == "completed"),
-    }
-    return f"Updated todos: {stats['pending']} pending, {stats['in_progress']} in progress, {stats['completed']} completed"
+    """Set the todo list after validating every item.
+
+    Args:
+        todos: List of items; each requires content, status (pending/in_progress/completed), and activeForm.
+        ctx: Sandbox context injected by the framework.
+    """
+    validated: list[dict] = []
+    errors: list[str] = []
+    for index, item in enumerate(todos, 1):
+        try:
+            validated.append(TodoItem.model_validate(item).model_dump())
+        except ValidationError as exc:
+            detail = "; ".join(
+                f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+                for err in exc.errors()
+            )
+            errors.append(f"Item {index}: {detail}")
+    if errors:
+        return "Invalid todo list; nothing was saved:\n" + "\n".join(errors)
+
+    in_progress = [
+        index for index, item in enumerate(validated, 1) if item["status"] == "in_progress"
+    ]
+    if len(in_progress) > 1:
+        return (
+            f"Invalid todo list: {len(in_progress)} items are in_progress "
+            f"(items {', '.join(str(i) for i in in_progress)}); "
+            "at most one item may be in_progress at a time."
+        )
+
+    _todos[ctx.session_id] = validated
+    return f"Updated todos: {_summarize(validated)}"
 
 
-@tool("Signal that the task is complete")
-async def done(message: str) -> str:
-    """Call this when the task is finished."""
-    return f"TASK COMPLETE: {message}"
+@tool("Signal task completion with a summary of finished and pending todos")
+async def done(
+    message: str,
+    ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],
+) -> str:
+    """Call this when the task is finished.
+
+    Args:
+        message: Short summary of what was accomplished.
+        ctx: Sandbox context injected by the framework.
+    """
+    todos = _todos.get(ctx.session_id, [])
+    completed = [
+        t.get("content", "")
+        for t in todos
+        if isinstance(t, dict) and t.get("status") == "completed"
+    ]
+    unfinished = [
+        t for t in todos if isinstance(t, dict) and t.get("status") != "completed"
+    ]
+    lines = [f"TASK COMPLETE: {message}", f"Todo status: {_summarize(todos)}"]
+    if completed:
+        lines.append("Completed:\n" + "\n".join(f"  - {item}" for item in completed))
+    if unfinished:
+        lines.append(
+            "Still pending:\n"
+            + "\n".join(
+                f"  - {STATUS_MARKS.get(t.get('status'), '[?]')} {t.get('content', '<missing content>')}"
+                for t in unfinished
+            )
+        )
+        lines.append(
+            f"... [warning: {len(unfinished)} item(s) are not completed; "
+            "finish them or report them explicitly to the user]"
+        )
+    return "\n".join(lines)

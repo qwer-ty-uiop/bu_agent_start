@@ -11,6 +11,12 @@ python -m pip install pydantic openai httpx prompt-toolkit rich python-dotenv an
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
+可选：安装 `charset-normalizer` 可启用统计编码检测，用于读取非 UTF-8 文本与命令输出；未安装时自动回退到固定候选编码。
+
+```powershell
+python -m pip install "charset-normalizer>=3.0.0"
+```
+
 在本地 `.env` 中配置支持工具调用的 OpenAI 兼容服务。请勿分享或提交真实密钥。
 
 ```dotenv
@@ -43,6 +49,15 @@ python main.py --root-dir ./workspace
 | `todo_read`、`todo_write` | 查看和更新待办事项 |
 | `done` | 标记任务完成 |
 
+工具采用统一的分页与状态反馈：被截断的结果会附带总数与续查 `offset`，读取失败的文件会列出原因，不会静默跳过。
+
+- `read`：`offset`（从 1 开始）与 `limit`（默认 200，上限 500）分段读取，建议先用 `grep`/`glob_search` 定位。
+- `write`：`mode` 可选 `create`（默认，拒绝覆盖已有文件）、`overwrite`（全量重写）、`replace`（配合 `old_string` 按指定文本局部替换，可加 `replace_all`）。
+- `edit`：`old_string` 默认要求唯一匹配，多处匹配时给出行号并提示扩大上下文或传 `replace_all=True`；成功后返回简短 diff。
+- `glob_search` / `grep`：支持 `limit`、`offset` 分页；`grep` 另支持 `context_lines`、`case_sensitive`，并展示命中位置附近的文本窗口。
+- `bash`：分别返回退出码、STDOUT、STDERR，支持 `timeout` 与 `max_output_chars`，命令输出自动检测编码。
+- `todo_read` / `todo_write` / `done`：待办项需包含 `content`、`status`（`pending`/`in_progress`/`completed`，最多一项进行中）、`activeForm`，非法数据整批拒绝；`done` 汇总已完成与仍待处理的事项。
+
 ## 源码导读
 
 | 路径 | 职责 |
@@ -51,6 +66,7 @@ python main.py --root-dir ./workspace
 | `cli/app.py` | 接收终端输入，展示执行事件 |
 | `tools/__init__.py` | 汇总注册工具 |
 | `tools/sandbox.py` | 管理工作目录和路径检查 |
+| `tools/common.py` | 编码检测、截断控制与唯一匹配替换内核 |
 | `bu_agent_sdk/agent/service.py` | 协调模型请求、工具执行和上下文管理 |
 | `bu_agent_sdk/llm/` | 封装模型接口和消息格式 |
 | `bu_agent_sdk/tools/` | 提供工具装饰器和依赖注入 |

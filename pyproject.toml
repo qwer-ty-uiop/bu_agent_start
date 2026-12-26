@@ -21,6 +21,9 @@ dev = [
     "black>=23.0.0",
     "ruff>=0.1.0",
 ]
+encoding = [
+    "charset-normalizer>=3.0.0",
+]
 
 [project.scripts]
 bu-agent = "bu_agent_cli.main:main"

@@ -63,6 +63,14 @@ python main.py --skill project-analysis   # 启动时预加载指定 Skill
 - `skill_load`：按技能名加载 `SKILL.md`（省略 `resource`），或传相对路径读取 `templates/`、`references/` 等附属资源；路径限制在该技能目录内。
 - `todo_read` / `todo_write` / `done`：待办项需包含 `content`、`status`（`pending`/`in_progress`/`completed`，最多一项进行中）、`activeForm`，非法数据整批拒绝；`done` 汇总已完成与仍待处理的事项。
 
+### 性能要点
+
+- **搜索遍历**：`glob_search` / `grep` 使用 `os.scandir` 遍历并在下探前剪枝 `.git`、`__pycache__`；遍历结果自带相对路径，匹配与输出阶段不再为每个文件创建 `Path` 对象或调用 `relative_to()`（这是此前 glob/grep 的主要 Python 开销之一）。
+- **grep 执行**：小文件读取与匹配通过共享线程池并发；无正则元字符的查询走字面量子串快速路径；正则查询先做整文件预过滤再逐行匹配；二进制文件在读取前用 64KB 采样快速拒绝，避免昂贵的编码检测。扫描阶段只返回轻量的命中行号与匹配列区间，最终只为 `offset`/`limit` 选中的那一页生成片段文本，页码之外的命中只计数不格式化；片段直接复用匹配区间，不再对命中行二次执行正则搜索（仿 Codex 的按需计算/只物化 Top-N 结果）。
+- **read 执行**：纯 LF 的 UTF-8 文件按 `offset` 从较近的一端切片，不构造整份行列表；CRLF / 特殊分隔符文件保持 `splitlines()` 语义；小文件同步读取，大文件放到线程池执行；`read_text_safe` 直接接受字符串路径并 `open()`，避免逐文件构造 `Path`。
+- **edit 执行**：用 `str.count` 统计匹配次数、只计算需要展示的行号；diff 仅比较改动附近的一小段并修正 hunk 行号，不再对整份大文件做序列比较；LF 文件跳过换行归一化与多趟换行统计的快速路径。
+- **工具框架**：`@tool` 在构造时缓存函数签名与类型注解，每次调用不再重复执行 `inspect.signature` / `get_type_hints`；文件与搜索类阻塞操作通过 `asyncio.to_thread` 执行，使同一轮的多个工具调用可以并发运行。
+
 ## Skill 系统
 
 采用 Codex 式的**三阶段渐进加载**：启动时只把各 Skill 的 `name` 与 `description` 注入 System Prompt；模型判断任务匹配后通过 `skill_load` 读取完整 `SKILL.md`；需要模板或参考资料时再按需读取对应附属文件。

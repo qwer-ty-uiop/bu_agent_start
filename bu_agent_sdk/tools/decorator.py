@@ -171,23 +171,30 @@ class Tool:
     _definition: ToolDefinition | None = field(default=None, repr=False)
     _dependencies: dict[str, Depends] = field(default_factory=dict, repr=False)
     _param_types: dict[str, type] = field(default_factory=dict, repr=False)
+    _signature: inspect.Signature | None = field(default=None, init=False, repr=False)
+    _hints: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    _model_params: list[tuple[str, type]] = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self):
         if not self.name:
             self.name = self.func.__name__
+
+        # Introspect the callable once at construction; execute() runs on every
+        # tool call and must not pay inspect.signature/get_type_hints again.
+        self._signature = inspect.signature(self.func)
+        try:
+            self._hints = get_type_hints(self.func, include_extras=True)
+        except Exception:
+            self._hints = {}
 
         # Analyze function signature
         self._analyze_signature()
 
     def _analyze_signature(self):
         """Analyze function signature to extract parameters and dependencies."""
-        sig = inspect.signature(self.func)
-
-        # Get type hints, including Annotated types
-        try:
-            hints = get_type_hints(self.func, include_extras=True)
-        except Exception:
-            hints = {}
+        sig = self._signature
+        assert sig is not None
+        hints = self._hints
 
         for param_name, param in sig.parameters.items():
             if param_name == "self":
@@ -227,6 +234,12 @@ class Tool:
                 continue
             self._param_types[param_name] = hint
 
+        self._model_params = [
+            (name, param_type)
+            for name, param_type in self._param_types.items()
+            if inspect.isclass(param_type) and issubclass(param_type, BaseModel)
+        ]
+
     @property
     def definition(self) -> ToolDefinition:
         """Generate the ToolDefinition for this tool."""
@@ -237,8 +250,8 @@ class Tool:
         properties: dict[str, Any] = {}
         required: list[str] = []
 
-        sig = inspect.signature(self.func)
-        hints = get_type_hints(self.func)
+        sig = self._signature
+        assert sig is not None
 
         for param_name, param_type in self._param_types.items():
             # Check if it's a Pydantic model (single model parameter pattern)
@@ -311,25 +324,21 @@ class Tool:
         call_kwargs = {**kwargs, **resolved_deps}
 
         # Handle Pydantic model parameters
-        sig = inspect.signature(self.func)
-        hints = get_type_hints(self.func)
-
-        for param_name, param_type in self._param_types.items():
-            if inspect.isclass(param_type) and issubclass(param_type, BaseModel):
-                # If we have a single Pydantic model param, instantiate it from kwargs
-                if param_name in call_kwargs:
-                    if isinstance(call_kwargs[param_name], dict):
-                        call_kwargs[param_name] = param_type(**call_kwargs[param_name])
-                else:
-                    # Kwargs are the model fields directly
-                    model_kwargs = {
-                        k: v for k, v in kwargs.items() if k in param_type.model_fields
-                    }
-                    call_kwargs = {
-                        param_name: param_type(**model_kwargs),
-                        **resolved_deps,
-                    }
-                    break
+        for param_name, param_type in self._model_params:
+            # If we have a single Pydantic model param, instantiate it from kwargs
+            if param_name in call_kwargs:
+                if isinstance(call_kwargs[param_name], dict):
+                    call_kwargs[param_name] = param_type(**call_kwargs[param_name])
+            else:
+                # Kwargs are the model fields directly
+                model_kwargs = {
+                    k: v for k, v in kwargs.items() if k in param_type.model_fields
+                }
+                call_kwargs = {
+                    param_name: param_type(**model_kwargs),
+                    **resolved_deps,
+                }
+                break
 
         # Execute the function
         result = await self.func(**call_kwargs)

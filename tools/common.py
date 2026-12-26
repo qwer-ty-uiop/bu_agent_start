@@ -2,6 +2,7 @@
 
 import codecs
 import difflib
+import re
 from pathlib import Path
 
 try:
@@ -15,6 +16,21 @@ MAX_CONTROL_RATIO = 0.05
 HIGH_CONFIDENCE = 0.8
 MAX_STATISTICAL_CHAOS = 0.5
 FALLBACK_ENCODINGS = ("gb18030", "big5", "cp1252")
+BINARY_FILE_ERROR = (
+    "File appears to be binary or uses an unsupported encoding; use bash to inspect it."
+)
+_SNIFF_BYTES = 65536
+_CHARSET_PROBE_BYTES = 100_000
+# Bytes that are control characters in decoded text (except common whitespace).
+_CONTROL_BYTES = bytes(
+    b for b in range(256) if (b < 32 and b not in b"\t\n\r\f\v") or b == 127
+)
+_UTF16_32_BOMS = (
+    codecs.BOM_UTF16_LE,
+    codecs.BOM_UTF16_BE,
+    codecs.BOM_UTF32_LE,
+    codecs.BOM_UTF32_BE,
+)
 
 
 def truncate(
@@ -59,6 +75,14 @@ def _looks_binary(text: str) -> bool:
     return control / len(text) > MAX_CONTROL_RATIO
 
 
+def _looks_binary_bytes(sample: bytes) -> bool:
+    """Fast byte-level binary sniff used before attempting expensive decoders."""
+    if not sample:
+        return False
+    kept = sample.translate(None, _CONTROL_BYTES)
+    return (len(sample) - len(kept)) / len(sample) > MAX_CONTROL_RATIO
+
+
 def decode_bytes_smart(
     raw: bytes,
 ) -> tuple[str | None, str | None, str | None, float | None]:
@@ -99,8 +123,14 @@ def decode_bytes_smart(
             if not _looks_binary(text):
                 return text, encoding, None, 0.6
 
+    # Fast reject binary data before invoking the statistical detector.
+    sample = raw[:_SNIFF_BYTES]
+    if sample.count(0) / len(sample) <= 0.1 and _looks_binary_bytes(sample):
+        return None, None, BINARY_FILE_ERROR, None
+
     if _charset_from_bytes is not None:
-        best = _charset_from_bytes(raw).best()
+        probe = raw if len(raw) <= _CHARSET_PROBE_BYTES else raw[:_CHARSET_PROBE_BYTES]
+        best = _charset_from_bytes(probe).best()
         chaos = float(best.chaos) if best is not None else 1.0
         coherence = float(best.coherence) if best is not None else 0.0
         if best is not None and best.encoding and chaos <= MAX_STATISTICAL_CHAOS and coherence > 0:
@@ -125,36 +155,66 @@ def decode_bytes_smart(
     return (
         None,
         None,
-        "File appears to be binary or uses an unsupported encoding; use bash to inspect it.",
+        BINARY_FILE_ERROR,
         None,
     )
 
 
+def _sample_obviously_binary(sample: bytes) -> bool:
+    """Sniff the first bytes so huge binaries are never read or decoded fully."""
+    if not sample:
+        return False
+    try:
+        sample.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        pass
+    if sample.startswith(_UTF16_32_BOMS):
+        return False
+    if sample.count(0) / len(sample) > 0.1:
+        return False
+    return _looks_binary_bytes(sample)
+
+
 def read_text_safe(
-    path: Path,
+    path: Path | str,
 ) -> tuple[str | None, str | None, str | None, float | None]:
     """Read a text file with encoding detection; return (content, encoding, error, confidence)."""
     try:
-        raw = path.read_bytes()
+        with open(path, "rb") as fh:
+            sample = fh.read(_SNIFF_BYTES)
+            if _sample_obviously_binary(sample):
+                return None, None, BINARY_FILE_ERROR, None
+            # Avoid a second read syscall for files that fit in the first read.
+            raw = sample if len(sample) < _SNIFF_BYTES else sample + fh.read()
     except OSError as exc:
         return None, None, f"Error reading file: {exc}", None
     return decode_bytes_smart(raw)
 
 
-def _occurrence_line_numbers(text: str, old: str) -> list[int]:
+def _occurrence_line_numbers(
+    text: str, old: str, *, limit: int | None = None
+) -> list[int]:
     """Return 1-based start lines of non-overlapping occurrences of old."""
     numbers: list[int] = []
-    start = 0
-    while True:
-        index = text.find(old, start)
+    search_from = 0
+    counted_to = 0
+    line = 1
+    while limit is None or len(numbers) < limit:
+        index = text.find(old, search_from)
         if index == -1:
             break
-        numbers.append(text.count("\n", 0, index) + 1)
-        start = index + len(old)
+        line += text.count("\n", counted_to, index)
+        numbers.append(line)
+        # Keep counting from this match start so newlines inside `old` count too.
+        counted_to = index
+        search_from = index + len(old)
     return numbers
 
 
 def _dominant_newline(text: str) -> str:
+    if "\r" not in text:
+        return "\n"
     crlf = text.count("\r\n")
     lf = text.count("\n") - crlf
     cr = text.count("\r") - crlf
@@ -166,22 +226,71 @@ def _dominant_newline(text: str) -> str:
 
 
 def _normalize_newlines(text: str, newline: str) -> str:
+    if newline == "\n" and "\r" not in text:
+        return text
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", newline)
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@(.*)$")
+
+
+def _shift_hunk_header(line: str, offset: int) -> str:
+    if offset == 0:
+        return line
+    match = _HUNK_HEADER_RE.match(line)
+    if match is None:
+        return line
+    old_start = int(match.group(1)) + offset
+    new_start = int(match.group(3)) + offset
+    return (
+        f"@@ -{old_start}{match.group(2) or ''} "
+        f"+{new_start}{match.group(4) or ''} @@{match.group(5)}"
+    )
+
+
 def compact_diff(before: str, after: str, path: Path) -> str:
-    """Return a short unified diff summary of the change."""
+    """Return a short unified diff summary of the change.
+
+    Only the changed region plus one context line per side is diffed, so editing
+    near the end of a very large file stays fast instead of comparing every line.
+    """
+    before_lines = before.splitlines()
+    after_lines = after.splitlines()
+    if before_lines == after_lines:
+        return "(no line changes)"
+
+    max_prefix = min(len(before_lines), len(after_lines))
+    prefix = 0
+    while prefix < max_prefix and before_lines[prefix] == after_lines[prefix]:
+        prefix += 1
+
+    max_suffix = max_prefix - prefix
+    suffix = 0
+    while (
+        suffix < max_suffix
+        and before_lines[-1 - suffix] == after_lines[-1 - suffix]
+    ):
+        suffix += 1
+
+    start = max(0, prefix - 1)
+    before_end = min(len(before_lines), len(before_lines) - suffix + 1)
+    after_end = min(len(after_lines), len(after_lines) - suffix + 1)
     diff_lines = list(
         difflib.unified_diff(
-            before.splitlines(),
-            after.splitlines(),
+            before_lines[start:before_end],
+            after_lines[start:after_end],
             fromfile=f"a/{path.name}",
             tofile=f"b/{path.name}",
             lineterm="",
             n=1,
         )
     )
-    diff = "\n".join(diff_lines[2:]) if len(diff_lines) > 2 else "(no line changes)"
+    if len(diff_lines) <= 2:
+        return "(no line changes)"
+    diff = "\n".join(
+        _shift_hunk_header(line, start) if line.startswith("@@") else line
+        for line in diff_lines[2:]
+    )
     return truncate(diff, MAX_DIFF_CHARS)
 
 
@@ -204,15 +313,15 @@ def replace_text_in_file(
     needle = _normalize_newlines(old_string, newline)
     replacement = _normalize_newlines(new_string, newline)
 
-    line_numbers = _occurrence_line_numbers(content, needle)
-    count = len(line_numbers)
+    count = content.count(needle)
     if count == 0:
         return (
             f"String not found in {path.name}: {old_string[:80]!r}. "
             "Use grep to locate the exact text before editing."
         )
+    line_numbers = _occurrence_line_numbers(content, needle, limit=20)
     if count > 1 and not replace_all:
-        shown = ", ".join(str(n) for n in line_numbers[:20])
+        shown = ", ".join(str(n) for n in line_numbers)
         more = f" (+{count - 20} more)" if count > 20 else ""
         return (
             f"Ambiguous edit: {count} matches in {path.name} at lines {shown}{more}. "
@@ -227,13 +336,15 @@ def replace_text_in_file(
             "Convert it to UTF-8 first (e.g. via bash/iconv), then retry."
         )
 
-    updated = content.replace(needle, replacement)
+    updated = content.replace(needle, replacement) if replace_all else content.replace(
+        needle, replacement, 1
+    )
     try:
         path.write_bytes(updated.encode(encoding))
     except OSError as exc:
         return f"Error writing file: {exc}"
 
-    lines = ", ".join(str(n) for n in line_numbers[:20])
+    lines = ", ".join(str(n) for n in line_numbers)
     more = f" (+{count - 20} more)" if count > 20 else ""
     encoding_note = f" [encoding: {encoding}]" if encoding != "utf-8" else ""
     return (

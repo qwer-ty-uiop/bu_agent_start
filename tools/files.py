@@ -142,3 +142,66 @@ async def edit(
     if path.is_dir():
         return f"Path is a directory: {file_path}"
     return replace_text_in_file(path, old_string, new_string, replace_all=replace_all)
+
+
+@tool("Delete a file inside the sandbox; directories are not removed")
+async def delete(
+    file_path: str,
+    ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],
+) -> str:
+    """Delete a single file.
+
+    Args:
+        file_path: Path to the file, relative to the working directory.
+        ctx: Sandbox context injected by the framework.
+    """
+    try:
+        path = ctx.resolve_path(file_path)
+    except Exception as e:
+        return f"Security error: {e}"
+    if not path.exists():
+        return f"File not found: {file_path}"
+    if path.is_dir():
+        return f"Path is a directory: {file_path}; recursive deletion is not allowed."
+    try:
+        path.unlink()
+    except OSError as e:
+        return f"Error deleting file: {e}"
+    return f"Deleted {file_path}"
+
+
+@tool("Move or rename a file within the sandbox")
+async def move(
+    source: str,
+    destination: str,
+    ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],
+    overwrite: bool = False,
+) -> str:
+    """Move or rename a file within the sandbox.
+
+    Args:
+        source: Existing file path, relative to the working directory.
+        destination: Target file path, relative to the working directory.
+        ctx: Sandbox context injected by the framework.
+        overwrite: Replace destination if it already exists (default: false).
+    """
+    try:
+        src = ctx.resolve_path(source)
+        dst = ctx.resolve_path(destination)
+    except Exception as e:
+        return f"Security error: {e}"
+    if not src.exists():
+        return f"Source not found: {source}"
+    if src.is_dir() or dst.is_dir():
+        return "Error: move only operates on files, not directories."
+    if dst.exists() and not overwrite:
+        return f"Destination already exists: {destination}; pass overwrite=True to replace it."
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            src.replace(dst)
+        else:
+            src.rename(dst)
+    except OSError as e:
+        return f"Error moving file: {e}"
+    return f"Moved {source} -> {destination}"

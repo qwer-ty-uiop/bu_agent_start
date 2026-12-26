@@ -692,24 +692,48 @@ Keep the summary brief but informative."""
                 continue
 
             # 如果有tool calls，执行工具
-            # Execute all tool calls
-            for tool_call in response.tool_calls:
+            # Independent calls run concurrently, while results are appended in call order.
+            tool_calls = response.tool_calls
+            can_parallelize = len(tool_calls) > 1 and not any(
+                tc.function.name in ("done", "done_autonomous") for tc in tool_calls
+            )
+            if can_parallelize:
+                outcomes = await asyncio.gather(
+                    *(self._execute_tool_call(tc) for tc in tool_calls),
+                    return_exceptions=True,
+                )
+            else:
+                outcomes = []
+                for tool_call in tool_calls:
+                    try:
+                        outcomes.append(await self._execute_tool_call(tool_call))
+                    except Exception as exc:
+                        outcomes.append(exc)
+
+            for tool_call, tool_result in zip(tool_calls, outcomes):
                 tool_calls_made += 1
-                try:
-                    # todo: 看看这个代码
-                    tool_result = await self._execute_tool_call(tool_call)
-                    self._messages.append(tool_result)
-                except TaskComplete as e:
+                if isinstance(tool_result, TaskComplete):
                     # 工具可以通过抛异常来结束agent
                     self._messages.append(
                         ToolMessage(
                             tool_call_id=tool_call.id,
                             tool_name=tool_call.function.name,
-                            content=f"Task completed: {e.message}",
+                            content=f"Task completed: {tool_result.message}",
                             is_error=False,
                         )
                     )
-                    return e.message
+                    return tool_result.message
+                if isinstance(tool_result, BaseException):
+                    self._messages.append(
+                        ToolMessage(
+                            tool_call_id=tool_call.id,
+                            tool_name=tool_call.function.name,
+                            content=f"Error executing tool: {tool_result}",
+                            is_error=True,
+                        )
+                    )
+                    continue
+                self._messages.append(tool_result)
 
             # Check for compaction after tool execution
             await self._check_and_compact(response)
@@ -812,25 +836,24 @@ Keep the summary brief but informative."""
             if response.content:
                 yield TextEvent(content=response.content)
 
-            # Execute all tool calls, yielding events for each
-            step_number = 0
-            for tool_call in response.tool_calls:
-                step_number += 1
+            # Execute all tool calls, yielding events for each.
+            # Independent calls run concurrently; emitted events stay in call order.
+            tool_calls = response.tool_calls
+            can_parallelize = len(tool_calls) > 1 and not any(
+                tc.function.name in ("done", "done_autonomous") for tc in tool_calls
+            )
+            for step_number, tool_call in enumerate(tool_calls, 1):
                 tool_name = tool_call.function.name
-
-                # Yield the tool call event
                 try:
                     args = json.loads(tool_call.function.arguments)
                 except json.JSONDecodeError:
                     args = {"_raw": tool_call.function.arguments}
 
-                # Emit step start event
                 yield StepStartEvent(
                     step_id=tool_call.id,
                     title=tool_name,
                     step_number=step_number,
                 )
-
                 yield ToolCallEvent(
                     tool=tool_name,
                     args=args,
@@ -838,50 +861,68 @@ Keep the summary brief but informative."""
                     display_name=tool_name,
                 )
 
-                # Execute the tool
-                step_start_time = time.time()
+            async def _timed_call(tc):
+                started_at = time.time()
                 try:
-                    tool_result = await self._execute_tool_call(tool_call)
-                    self._messages.append(tool_result)
+                    result = await self._execute_tool_call(tc)
+                except Exception as exc:
+                    result = exc
+                return tc, result, (time.time() - started_at) * 1000
 
-                    # Extract screenshot if present (for browser tools)
-                    screenshot_base64 = self._extract_screenshot(tool_result)
+            if can_parallelize:
+                outcomes = await asyncio.gather(*(_timed_call(tc) for tc in tool_calls))
+            else:
+                outcomes = []
+                for tool_call in tool_calls:
+                    outcome = await _timed_call(tool_call)
+                    outcomes.append(outcome)
+                    if isinstance(outcome[1], TaskComplete):
+                        break
 
-                    # Yield the tool result event
-                    yield ToolResultEvent(
-                        tool=tool_name,
-                        result=tool_result.text,
-                        tool_call_id=tool_call.id,
-                        is_error=tool_result.is_error,
-                        screenshot_base64=screenshot_base64,
-                    )
-
-                    # Emit step complete event
-                    step_duration_ms = (time.time() - step_start_time) * 1000
-                    yield StepCompleteEvent(
-                        step_id=tool_call.id,
-                        status="error" if tool_result.is_error else "completed",
-                        duration_ms=step_duration_ms,
-                    )
-                except TaskComplete as e:
+            for tool_call, tool_result, step_duration_ms in outcomes:
+                tool_name = tool_call.function.name
+                if isinstance(tool_result, TaskComplete):
                     # done_autonomous already validates todos before raising TaskComplete,
                     # so can complete immediately
                     self._messages.append(
                         ToolMessage(
                             tool_call_id=tool_call.id,
-                            tool_name=tool_call.function.name,
-                            content=f"Task completed: {e.message}",
+                            tool_name=tool_name,
+                            content=f"Task completed: {tool_result.message}",
                             is_error=False,
                         )
                     )
                     yield ToolResultEvent(
-                        tool=tool_call.function.name,
-                        result=f"Task completed: {e.message}",
+                        tool=tool_name,
+                        result=f"Task completed: {tool_result.message}",
                         tool_call_id=tool_call.id,
                         is_error=False,
                     )
-                    yield FinalResponseEvent(content=e.message)
+                    yield FinalResponseEvent(content=tool_result.message)
                     return
+
+                if isinstance(tool_result, BaseException):
+                    result_text = f"Error executing tool: {tool_result}"
+                    is_error = True
+                    screenshot_base64 = None
+                else:
+                    self._messages.append(tool_result)
+                    screenshot_base64 = self._extract_screenshot(tool_result)
+                    result_text = tool_result.text
+                    is_error = tool_result.is_error
+
+                yield ToolResultEvent(
+                    tool=tool_name,
+                    result=result_text,
+                    tool_call_id=tool_call.id,
+                    is_error=is_error,
+                    screenshot_base64=screenshot_base64,
+                )
+                yield StepCompleteEvent(
+                    step_id=tool_call.id,
+                    status="error" if is_error else "completed",
+                    duration_ms=step_duration_ms,
+                )
 
             # Check for compaction after tool execution
             await self._check_and_compact(response)

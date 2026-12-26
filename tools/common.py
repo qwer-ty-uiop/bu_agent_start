@@ -29,6 +29,24 @@ def truncate(
     return f"{text[:limit]}\n... [truncated: {omitted} chars omitted; {hint}]"
 
 
+def truncate_middle(
+    text: str,
+    limit: int = MAX_OUTPUT_CHARS,
+    hint: str = "narrow your command or reduce its scope",
+) -> str:
+    """Keep both the beginning and the end of long output (errors often appear last)."""
+    if len(text) <= limit:
+        return text
+    head = max(1, limit // 2)
+    tail = max(1, limit - head)
+    omitted = len(text) - head - tail
+    return (
+        f"{text[:head]}\n"
+        f"... [truncated: {omitted} chars omitted in the middle; {hint}]\n"
+        f"{text[-tail:]}"
+    )
+
+
 def _looks_binary(text: str) -> bool:
     """Reject decodings that produce a high ratio of control characters."""
     if not text:

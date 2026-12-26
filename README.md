@@ -44,8 +44,8 @@ python main.py --root-dir ./workspace
 | 工具 | 用途 |
 | --- | --- |
 | `glob_search`、`grep` | 按文件名模式查找文件、按正则表达式搜索内容 |
-| `read`、`write`、`edit` | 读取、写入文件或替换文本 |
-| `bash` | 调用系统 Shell 执行命令 |
+| `read`、`write`、`edit`、`delete`、`move` | 读取、写入、替换、删除或移动文件 |
+| `bash`、`bash_poll` | 调用系统 Shell 执行命令，轮询或取消后台会话 |
 | `todo_read`、`todo_write` | 查看和更新待办事项 |
 | `done` | 标记任务完成 |
 
@@ -55,7 +55,9 @@ python main.py --root-dir ./workspace
 - `write`：`mode` 可选 `create`（默认，拒绝覆盖已有文件）、`overwrite`（全量重写）、`replace`（配合 `old_string` 按指定文本局部替换，可加 `replace_all`）。
 - `edit`：`old_string` 默认要求唯一匹配，多处匹配时给出行号并提示扩大上下文或传 `replace_all=True`；成功后返回简短 diff。
 - `glob_search` / `grep`：支持 `limit`、`offset` 分页；`grep` 另支持 `context_lines`、`case_sensitive`，并展示命中位置附近的文本窗口。
-- `bash`：分别返回退出码、STDOUT、STDERR，支持 `timeout` 与 `max_output_chars`，命令输出自动检测编码。
+- `delete` / `move`：删除单个文件，或在沙盒内移动/重命名文件；不处理目录，目标已存在时 `move` 默认拒绝（可传 `overwrite=True`）。
+- `bash`：分别返回退出码、STDOUT、STDERR，支持 `timeout`、`yield_time` 与 `max_output_chars`，输出头尾保留并自动检测编码；超过 `yield_time` 仍在运行的命令转入后台并返回 `session_id`。
+- `bash_poll`：按 `session_id` 获取后台命令的新输出与状态，传 `cancel=True` 终止进程。
 - `todo_read` / `todo_write` / `done`：待办项需包含 `content`、`status`（`pending`/`in_progress`/`completed`，最多一项进行中）、`activeForm`，非法数据整批拒绝；`done` 汇总已完成与仍待处理的事项。
 
 ## 源码导读

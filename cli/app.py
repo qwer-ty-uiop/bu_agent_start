@@ -155,7 +155,7 @@ class ClaudeCodeCLI:
   [blue]exit[/blue]          - Exit the CLI
   [blue]pwd[/blue]           - Print current working directory
   [blue]ls [path][/blue]     - List files in directory (AI can do this too)
-  [blue]/skill [req][/blue]  - Use a named skill (e.g. /project-analysis 整理项目)
+  [blue]/<skill-name> [req][/blue]  - Use a skill directly (e.g. /project-analysis 整理项目)
 
 [bold cyan]Available Tools (for AI):[/bold cyan]
 
@@ -167,7 +167,7 @@ class ClaudeCodeCLI:
   [blue]grep <pattern>[/blue] - Search file contents
   [blue]todos[/blue]         - Manage todo list
 
-[bold cyan]Tips:[/boldcyan]
+[bold cyan]Tips:[/bold cyan]
 
   - Just type your request naturally, e.g., "List all Python files"
   - The AI will use tools automatically to help you

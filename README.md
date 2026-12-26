@@ -47,7 +47,7 @@ python main.py --skill project-analysis   # 启动时预加载指定 Skill
 | `glob_search`、`grep` | 按文件名模式查找文件、按正则表达式搜索内容 |
 | `read`、`write`、`edit`、`delete`、`move` | 读取、写入、替换、删除或移动文件 |
 | `bash`、`bash_poll` | 调用系统 Shell 执行命令，轮询或取消后台会话 |
-| `skill_load` | 按需加载 Skill 的 `SKILL.md` 或附属资源 |
+| `skill_load` | 按需加载 Skill 的 `SKILL.md` 或附属资源，超长内容按行分页续读 |
 | `todo_read`、`todo_write` | 查看和更新待办事项 |
 | `done` | 标记任务完成 |
 
@@ -60,7 +60,7 @@ python main.py --skill project-analysis   # 启动时预加载指定 Skill
 - `delete` / `move`：删除单个文件，或在沙盒内移动/重命名文件；不处理目录，目标已存在时 `move` 默认拒绝（可传 `overwrite=True`）。
 - `bash`：分别返回退出码、STDOUT、STDERR，支持 `timeout`、`yield_time` 与 `max_output_chars`，输出头尾保留并自动检测编码；超过 `yield_time` 仍在运行的命令转入后台并返回 `session_id`。
 - `bash_poll`：按 `session_id` 获取后台命令的新输出与状态，传 `cancel=True` 终止进程。
-- `skill_load`：按技能名加载 `SKILL.md`（省略 `resource`），或传相对路径读取 `templates/`、`references/` 等附属资源；路径限制在该技能目录内。
+- `skill_load`：按技能名加载 `SKILL.md`（省略 `resource`），或传相对路径读取 `templates/`、`references/` 等附属资源；路径限制在该技能目录内。正文超过 12000 字符时按行返回首批内容并给出下一 `offset` 续读提示（`offset` 从 1 开始），无需依赖 `read`，沙盒外的内置 Skill 也能完整读取。
 - `todo_read` / `todo_write` / `done`：待办项需包含 `content`、`status`（`pending`/`in_progress`/`completed`，最多一项进行中）、`activeForm`，非法数据整批拒绝；`done` 汇总已完成与仍待处理的事项。
 
 ### 性能要点
@@ -98,7 +98,7 @@ metadata:
 
 - `name`、`description` 必填；`description` 应写明「做什么、何时适用」，便于模型准确选择。新增符合约定的 Skill 目录后重启即可使用，无需改核心代码。
 - 格式错误、重名或资源缺失只会跳过该 Skill 并打印警告，不影响其他 Skill。
-- 三种使用方式：模型根据任务自主选择、启动时 `--skill <name>` 预加载、交互中输入 `/<name> [任务描述]` 直接指定。
+- 三种使用方式：模型根据任务自主选择、启动时 `--skill <name>` 预加载、交互中输入 `/<name> [任务描述]` 直接指定（技能名直接作为命令，无需额外前缀）。
 - 运行时同时扫描项目内置 `skills/` 与 `--root-dir` 下的 `skills/`。
 
 ## 源码导读

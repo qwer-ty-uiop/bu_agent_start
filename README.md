@@ -30,6 +30,7 @@ LLM_BASE_URL=https://open.bigmodel.cn/api/coding/paas/v4
 ```powershell
 python main.py --root-dir ./workspace
 python main.py --skill project-analysis   # 启动时预加载指定 Skill
+python main.py --root-dir ./workspace --mcp-config .\mcp_servers.json  # 指定 MCP 配置文件
 ```
 
 可以输入“在 hello.txt 中写入你好，然后重新读取文件并告诉我内容”，或输入 `/project-analysis 整理项目结构并生成报告`。输入 `exit` 或 `quit` 退出。可用 `--model` 临时指定模型。
@@ -101,6 +102,114 @@ metadata:
 - 三种使用方式：模型根据任务自主选择、启动时 `--skill <name>` 预加载、交互中输入 `/<name> [任务描述]` 直接指定（技能名直接作为命令，无需额外前缀）。
 - 运行时同时扫描项目内置 `skills/` 与 `--root-dir` 下的 `skills/`。
 
+## MCP 接入（Streamable HTTP）
+
+`bu_agent_sdk/mcp/` 实现了一个基于 `httpx` 的 Streamable HTTP MCP 客户端，不需要额外依赖。启动时读取配置文件，连接每个 MCP 服务，自动拉取 `tools/list` 并注册为 Agent 工具；模型可以像使用本地工具一样调用它们，调用结果会进入 Agent Loop 供模型继续处理。
+
+### 配置
+
+默认读取项目根目录的 `mcp_servers.json`（已加入 `.gitignore`）；可通过 `--mcp-config <路径>` 或环境变量 `MCP_CONFIG` 指定其他路径。示例见 `mcp_servers.example.json`：
+
+```json
+{
+  "mcpServers": {
+    "microsoft-learn": {
+      "type": "streamable-http",
+      "url": "https://learn.microsoft.com/api/mcp",
+      "timeout": 30
+    },
+    "deepwiki": {
+      "type": "streamable-http",
+      "url": "https://mcp.deepwiki.com/mcp",
+      "timeout": 30
+    },
+    "context7": {
+      "type": "streamable-http",
+      "url": "https://mcp.context7.com/mcp",
+      "timeout": 30
+    },
+    "remote-with-auth": {
+      "type": "streamable-http",
+      "url": "https://your-mcp-server.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_TOKEN}"
+      },
+      "timeout": 30,
+      "enabled": false
+    }
+  }
+}
+```
+
+- `url` 必填，支持 `http://` 与 `https://`；`type` 默认 `streamable-http`（也接受 `http`）。
+- `headers` 用于认证或其他自定义请求头，值支持 `${ENV_VAR}` 占位符，启动时从环境变量展开。**不要把真实密钥写进配置文件**；缺少环境变量时只跳过该服务并提示变量名，不输出变量值。错误信息和日志也不会打印请求头。
+- `timeout` 是单次 HTTP 请求的超时秒数（默认 30）；`enabled: false` 可暂时禁用一个服务。
+- 单个服务配置错误、连接失败、认证失败或超时只会跳过该服务，其他 MCP 服务与本地工具仍可正常使用。
+
+示例中的 `microsoft-learn`、`deepwiki`、`context7` 都是无需认证的公开 Streamable HTTP MCP 服务；`remote-with-auth` 默认禁用，用来演示如何通过环境变量注入认证头（设置 `$env:MCP_TOKEN="..."` 后把 `enabled` 改为 `true` 即可启用）。
+
+### 启动与验证
+
+```powershell
+Copy-Item mcp_servers.example.json mcp_servers.json
+python main.py --root-dir ./workspace
+```
+
+启动时客户端会并发连接配置中的服务并拉取工具列表。欢迎面板会显示类似 `MCP: microsoft-learn (3 tools), deepwiki (3 tools), context7 (2 tools)` 的摘要，模型即可调用 `mcp__microsoft-learn__microsoft_docs_search`、`mcp__deepwiki__ask_wiki_question`、`mcp__context7__query-docs` 等工具。例如输入：
+
+```text
+用微软文档工具查一下 Model Context Protocol 的接入方式。
+```
+
+### 数据库 MCP 服务（自带）
+
+`servers/db_mcp_server.py` 是一个可直接运行的只读数据库 MCP Server（Streamable HTTP），基于 SQLAlchemy 适配不同数据库：同一套代码可用于 SQLite、PostgreSQL、MySQL/MariaDB、SQL Server、Oracle 等 SQLAlchemy 支持的数据库，只需安装对应驱动并换 `DATABASE_URL`。提供三个工具：
+
+| 工具 | 作用 |
+| --- | --- |
+| `list_tables` | 列出表、视图（可选 `schema`） |
+| `describe_table` | 查看表的列、类型、可空、默认值、主键、外键、索引 |
+| `query` | 执行单条只读标准 SQL（`SELECT` 或 `WITH ... SELECT`），支持 `:name` 命名参数与 `limit`（默认 100，最大 500） |
+
+```powershell
+# 安装依赖（SQLAlchemy 只在数据库服务这里需要；SQLite 驱动为 Python 内置）
+python -m pip install "sqlalchemy>=2.0"
+# 其他数据库再装各自驱动，例如：
+#   PostgreSQL: python -m pip install "psycopg[binary]"   -> postgresql+psycopg://user:pass@host:5432/dbname
+#   MySQL:      python -m pip install pymysql             -> mysql+pymysql://user:pass@host:3306/dbname
+
+# 启动服务（也可用环境变量 DATABASE_URL）；默认监听 http://127.0.0.1:8765/mcp
+python servers/db_mcp_server.py --database-url sqlite:///./data/app.db
+```
+
+在 `mcp_servers.json` 中加入该服务后正常启动 Agent：
+
+```json
+{
+  "mcpServers": {
+    "db": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "timeout": 30
+    }
+  }
+}
+```
+
+欢迎面板会显示 `MCP: db (3 tools)`，模型可用 `mcp__db__list_tables`、`mcp__db__describe_table`、`mcp__db__query`。例如可以说：“先看看数据库里有哪些表，再帮我统计每个用户的订单数和总金额。”
+
+- **只读限制**：只允许单条 `SELECT` 或 `WITH ... SELECT`；写操作、DDL、多语句、`SELECT ... INTO`、`PRAGMA` 等会在发送到数据库前被拒绝（校验忽略字符串和注释中的内容）。
+- **结果与错误**：`query` 返回 `columns`、`rows`、`row_count`、`truncated`；数据库报错作为工具错误返回给模型，密码在错误信息中脱敏。
+- **安全建议**：请使用只有 `SELECT` 权限的数据库账号（纵深防御）；该服务无鉴权，默认只监听 `127.0.0.1`，不要把端口直接暴露到公网；查询没有数据库侧超时，需要时请在数据库端配置 statement timeout。
+
+### 行为说明
+
+- **工具发现与命名**：连接后调用 `tools/list`（支持 `nextCursor` 分页），将注册名统一为 `mcp__<server>__<tool>`（清理非法字符并限制在 64 字符内，冲突时追加哈希）；工具描述注明来源，参数 Schema 原样使用服务端 `inputSchema`，并设置 `strict=False` 以保留可选参数。
+- **调用与结果**：模型调用工具时发起 `tools/call`，把 `content` 中的文本、资源链接、内嵌资源转为文字（图片/音频/二进制资源给出类型与大小说明，无 `content` 时回退 `structuredContent`），超过 12000 字符时保留头尾并标注省略量；`isError: true` 作为工具错误返回给模型，使其能根据错误信息调整。
+- **错误处理**：启动时并发连接各服务，每个服务独立捕获连接失败、超时和协议错误；工具调用超时或服务不可用时，错误会作为 `ToolMessage(is_error=True)` 回到模型，其他工具继续可用。不会自动重试工具调用，避免重复执行有副作用的操作。
+- **资源释放**：程序退出时对带 `Mcp-Session-Id` 的会话发送 `DELETE` 终止（best effort），并关闭 HTTP 客户端；在 `main.py` 的 `finally` 中执行。
+- **协议范围**：覆盖工具调用所需的 Streamable HTTP 子集（POST JSON-RPC、JSON 或 SSE 响应、会话与协议版本请求头、`tools/list`、`tools/call`、`DELETE`）。暂不包含 GET 服务端主动流、客户端主动 `ping` 探活、sampling/elicitation、resources/prompts 以及 `tools/list_changed` 动态刷新。
+
 ## 源码导读
 
 | 路径 | 职责 |
@@ -114,3 +223,6 @@ metadata:
 | `bu_agent_sdk/llm/` | 封装模型接口和消息格式 |
 | `bu_agent_sdk/tools/` | 提供工具装饰器和依赖注入 |
 | `bu_agent_sdk/skills/` | 发现 Skill、渲染目录摘要、按需加载正文与资源 |
+| `bu_agent_sdk/mcp/` | 读取 MCP 配置、Streamable HTTP 客户端、工具发现与注册 |
+| `servers/db_mcp_server.py` | 只读数据库 MCP Server（Streamable HTTP + SQLAlchemy） |
+| `mcp_servers.example.json` | MCP 配置示例（公开服务 + 环境变量认证占位符） |

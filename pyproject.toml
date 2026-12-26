@@ -24,6 +24,9 @@ dev = [
 encoding = [
     "charset-normalizer>=3.0.0",
 ]
+mcp-db = [
+    "sqlalchemy>=2.0",
+]
 
 [project.scripts]
 bu-agent = "bu_agent_cli.main:main"

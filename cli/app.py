@@ -96,7 +96,11 @@ class ClaudeCodeCLI:
     COLOR_FINAL = "bold green"
 
     def __init__(
-        self, agent: Agent, context: SandboxContext, catalog: SkillCatalog | None = None
+        self,
+        agent: Agent,
+        context: SandboxContext,
+        catalog: SkillCatalog | None = None,
+        mcp_summary: str | None = None,
     ):
         """Initialize CLI with pre-configured agent and context.
 
@@ -104,11 +108,13 @@ class ClaudeCodeCLI:
             agent: Configured Agent instance
             context: SandboxContext for the session
             catalog: Discovered skills catalog for explicit /skill-name selection
+            mcp_summary: Optional summary of connected MCP servers for the welcome panel
         """
         self._console = Console()
         self._agent = agent
         self._ctx = context
         self._catalog = catalog or SkillCatalog()
+        self._mcp_summary = mcp_summary
         self._step_number = 0
         self._loading: _LoadingIndicator | None = None
 
@@ -141,9 +147,11 @@ class ClaudeCodeCLI:
         self._console.print()
         self._console.print(f"[dim]Working directory:[/] {self._ctx.working_dir}")
         self._console.print(f"[dim]Model:[/] {self._agent.llm.model}")
-        self._console.print(f"[dim]Tools:[/] bash, read, write, edit, delete, move, glob, grep, skill_load, todos")
+        tool_names = ", ".join(tool.name for tool in self._agent.tools)
+        self._console.print(f"[dim]Tools:[/] {tool_names}")
         skills = ", ".join(self._catalog.names()) or "(none)"
         self._console.print(f"[dim]Skills:[/] {skills}")
+        self._console.print(f"[dim]MCP:[/] {self._mcp_summary or '(none)'}")
         self._console.print()
 
     def _print_help(self):
@@ -166,6 +174,7 @@ class ClaudeCodeCLI:
   [blue]glob <pattern>[/blue]- Find files by pattern
   [blue]grep <pattern>[/blue] - Search file contents
   [blue]todos[/blue]         - Manage todo list
+  [blue]mcp__<server>__<tool>[/blue] - Tools provided by connected MCP servers
 
 [bold cyan]Tips:[/bold cyan]
 

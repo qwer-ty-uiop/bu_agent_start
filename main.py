@@ -10,11 +10,13 @@ Usage:
     py -3.10 main.py --model gpt-4o
     py -3.10 main.py --root-dir ./other-project
     py -3.10 main.py --skill project-analysis
+    py -3.10 main.py --mcp-config ./mcp_servers.json
 
 Environment Variables:
     LLM_MODEL: Model to use (default: GLM-4.7)
     LLM_BASE_URL: LLM API base URL (default: https://open.bigmodel.cn/api/coding/paas/v4)
     API_KEY: API key for OpenAI-compatible APIs
+    MCP_CONFIG: Optional path to MCP servers JSON config (overrides default)
 """
 
 import argparse
@@ -25,6 +27,13 @@ from pathlib import Path
 
 from bu_agent_sdk import Agent
 from bu_agent_sdk.llm import ChatOpenAI
+from bu_agent_sdk.mcp import (
+    DEFAULT_CONFIG_FILENAME,
+    McpConfig,
+    McpConfigError,
+    McpManager,
+    load_mcp_config,
+)
 from bu_agent_sdk.skills import (
     SkillCatalog,
     discover_skills,
@@ -33,10 +42,20 @@ from bu_agent_sdk.skills import (
     render_catalog_section,
 )
 
+from bu_agent_sdk.tools import Tool
 from cli.app import ClaudeCodeCLI
 from tools import ALL_TOOLS, SandboxContext, get_sandbox_context
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+MCP_SYSTEM_PROMPT = (
+    "## MCP tools\n"
+    "- Tools named `mcp__<server>__<tool>` come from external MCP servers "
+    "connected over Streamable HTTP. Use them like any other tool when the task "
+    "needs that service, and base your next step on their returned content.\n"
+    "- If an MCP tool reports a timeout, connection failure, or tool error, "
+    "explain the problem or fall back to local tools; do not retry in a loop."
+)
 
 BASE_SYSTEM_PROMPT = (
     "You are a coding assistant working inside a sandboxed workspace. "
@@ -105,7 +124,41 @@ def parse_args():
         "-s",
         help="Preload a skill by name at startup (e.g. project-analysis)",
     )
+    parser.add_argument(
+        "--mcp-config",
+        help=(
+            "Path to MCP servers JSON config "
+            f"(default: {DEFAULT_CONFIG_FILENAME} in the project root; "
+            "the MCP_CONFIG env var overrides the default path)"
+        ),
+    )
     return parser.parse_args()
+
+
+def resolve_mcp_config_path(config_arg: str | None) -> tuple[Path, bool]:
+    """Return (config path, explicit) for the MCP servers config file."""
+    if config_arg:
+        return Path(config_arg).expanduser(), True
+    env_path = os.getenv("MCP_CONFIG", "").strip()
+    if env_path:
+        return Path(env_path).expanduser(), True
+    return PROJECT_ROOT / DEFAULT_CONFIG_FILENAME, False
+
+
+def load_mcp_config_for_cli(config_arg: str | None) -> McpConfig:
+    """Load MCP config; missing default file is fine, explicit errors exit clearly."""
+    path, explicit = resolve_mcp_config_path(config_arg)
+    if not path.exists():
+        if explicit:
+            raise SystemExit(f"MCP config file not found: {path}")
+        return McpConfig()
+    try:
+        return load_mcp_config(path)
+    except McpConfigError as exc:
+        if explicit:
+            raise SystemExit(str(exc)) from None
+        print(f"[mcp] {exc}", file=sys.stderr)
+        return McpConfig()
 
 
 def skill_roots(root_dir: Path | str | None) -> list[Path]:
@@ -139,6 +192,7 @@ def create_agent(
     *,
     catalog: SkillCatalog | None = None,
     skill_name: str | None = None,
+    extra_tools: list[Tool] | None = None,
 ) -> tuple[Agent, SandboxContext]:
     """Create configured Agent and SandboxContext.
 
@@ -160,10 +214,12 @@ def create_agent(
         if body.startswith("Unknown skill "):
             raise SystemExit(body)
         prompt_parts.append(f"## Active skill (selected by user)\n{body}")
+    if extra_tools:
+        prompt_parts.append(MCP_SYSTEM_PROMPT)
 
     agent = Agent(
         llm=llm,
-        tools=ALL_TOOLS,
+        tools=[*ALL_TOOLS, *(extra_tools or [])],
         system_prompt="\n\n".join(part for part in prompt_parts if part),
         dependency_overrides={
             get_sandbox_context: lambda: ctx,
@@ -181,18 +237,35 @@ async def main():
     for warning in catalog.warnings:
         print(f"[skills] {warning}", file=sys.stderr)
 
-    agent, ctx = create_agent(
-        model=args.model,
-        root_dir=args.root_dir,
-        catalog=catalog,
-        skill_name=args.skill,
-    )
-    cli = ClaudeCodeCLI(agent=agent, context=ctx, catalog=catalog)
-
+    mcp_config = load_mcp_config_for_cli(args.mcp_config)
+    for warning in mcp_config.warnings:
+        print(f"[mcp] {warning}", file=sys.stderr)
+    mcp_manager = McpManager(mcp_config.servers)
     try:
-        await cli.run()
-    except KeyboardInterrupt:
-        print("\n[yellow]Goodbye![/yellow]")
+        if mcp_config.servers:
+            await mcp_manager.connect()
+            for error in mcp_manager.errors:
+                print(f"[mcp] {error}", file=sys.stderr)
+
+        agent, ctx = create_agent(
+            model=args.model,
+            root_dir=args.root_dir,
+            catalog=catalog,
+            skill_name=args.skill,
+            extra_tools=mcp_manager.tools or None,
+        )
+        cli = ClaudeCodeCLI(
+            agent=agent,
+            context=ctx,
+            catalog=catalog,
+            mcp_summary=mcp_manager.summary() or None,
+        )
+        try:
+            await cli.run()
+        except KeyboardInterrupt:
+            print("\n[yellow]Goodbye![/yellow]")
+    finally:
+        await mcp_manager.aclose()
 
 
 if __name__ == "__main__":

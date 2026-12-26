@@ -199,9 +199,9 @@ python servers/db_mcp_server.py --database-url sqlite:///./data/app.db
 
 欢迎面板会显示 `MCP: db (3 tools)`，模型可用 `mcp__db__list_tables`、`mcp__db__describe_table`、`mcp__db__query`。例如可以说：“先看看数据库里有哪些表，再帮我统计每个用户的订单数和总金额。”
 
-- **只读限制**：`query` 只支持标准 SQL（单条 `SELECT` 或 `WITH ... SELECT`），不解析数据库方言扩展；常见的写操作、DDL、多语句、`SELECT ... INTO` 等会在发送前被拒绝。真正的安全边界在数据库会话层：SQLite 设置 `PRAGMA query_only=ON`，PostgreSQL 设置会话只读事务，MySQL/MariaDB 设置 `SET SESSION TRANSACTION READ ONLY`，每次请求结束回滚；没有会话级只读开关的方言（如 SQL Server、Oracle）启动时会提示改用只有 `SELECT` 权限的账号。
-- **结果与错误**：`query` 返回 `columns`、`rows`、`row_count`、`truncated` 和 `truncated_reason`（达到行数 `limit` 为 `"limit"`，达到结果大小预算为 `"size"`）；单个字段超过 4096 字符会截断并标注，整份结果超过 200 KB 停止取行。数据库报错作为工具错误返回给模型，密码在错误信息中脱敏。
-- **资源限制**：最多 8 个查询并发（超出时提示服务繁忙），查询超时约 10 秒（PostgreSQL/MySQL/MariaDB 用语句超时，SQLite 用进度回调中断）。
+- **只读限制**：`query` 只接受单条标准 SQL（`SELECT` 或 `WITH ... SELECT`），不识别数据库方言扩展：按标准 SQL 词法校验（字符串内用 `''` 转义引号、反斜杠按普通字符处理、不把 `#` 当注释），并拒绝 MySQL 风格的 `/*! ... */` 可执行注释；常见的写操作、DDL、多语句、`SELECT ... INTO` 等会在发送前被拒绝。真正的安全边界在数据库会话层：SQLite 设置 `PRAGMA query_only=ON`，PostgreSQL 设置会话只读事务，MySQL/MariaDB 设置 `SET SESSION TRANSACTION READ ONLY`，每次请求结束回滚；没有会话级只读开关的方言（如 SQL Server、Oracle）启动时会提示改用只有 `SELECT` 权限的账号。
+- **结果与错误**：`query` 逐行读取结果，超过 200 KB 预算立即停止取行；返回 `columns`、`rows`、`row_count`、`truncated` 和 `truncated_reason`（因结果大小停止为 `"size"`，已满行数 `limit` 且还有更多行为 `"limit"`）；单个字段超过 4096 字符会截断并标注。数据库报错作为工具错误返回给模型，密码在错误信息中脱敏。
+- **资源限制**：最多 8 个查询并发（超出时提示服务繁忙）；SQLite、PostgreSQL、MySQL/MariaDB 上 `query`、`list_tables`、`describe_table` 均受约 10 秒超时保护（SQLite 用进度回调中断，PostgreSQL/MySQL 用语句超时），其他方言没有可移植的超时开关，启动时会打印警告。
 - **安全建议**：请使用只有 `SELECT` 权限的数据库账号（纵深防御）；该服务无鉴权，默认只监听 `127.0.0.1`，不要把端口直接暴露到公网。
 
 ### 行为说明

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -540,12 +541,55 @@ class StreamableHttpClient:
                 )
         return bytes(buffer)
 
+    async def _iter_sse_lines(
+        self, response: httpx.Response, operation: str
+    ) -> AsyncIterator[str]:
+        """Yield decoded SSE lines, accepting LF, CRLF and bare CR line endings."""
+        buffer = bytearray()
+        received = 0
+        scan_from = 0
+        async for chunk in response.aiter_bytes():
+            received += len(chunk)
+            if received > MAX_RESPONSE_BYTES:
+                raise McpProtocolError(
+                    f"MCP server '{self.name}' SSE response exceeded "
+                    f"{MAX_RESPONSE_BYTES} bytes during {operation}."
+                )
+            buffer.extend(chunk)
+            while True:
+                terminator = -1
+                for index in range(scan_from, len(buffer)):
+                    if buffer[index] in (10, 13):  # LF or CR
+                        terminator = index
+                        break
+                if terminator == -1:
+                    scan_from = len(buffer)
+                    break
+                if buffer[terminator] == 13:
+                    if terminator + 1 >= len(buffer):
+                        # A CR may be the first half of a CRLF split across chunks.
+                        scan_from = terminator
+                        break
+                    if buffer[terminator + 1] == 10:
+                        end = terminator + 2
+                    else:
+                        end = terminator + 1
+                else:
+                    end = terminator + 1
+                line = bytes(buffer[:terminator])
+                del buffer[:end]
+                scan_from = 0
+                yield line.decode("utf-8", "replace")
+        if buffer:
+            raw = bytes(buffer)
+            if raw.endswith(b"\r"):
+                raw = raw[:-1]
+            yield raw.decode("utf-8", "replace")
+
     async def _read_sse_response(
         self, response: httpx.Response, request_id: Any, operation: str
     ) -> Any:
         data_lines: list[str] = []
-        buffer = bytearray()
-        received = 0
 
         async def handle_line(line: str) -> Any:
             if line == "":
@@ -564,26 +608,7 @@ class StreamableHttpClient:
             data_lines.append(value)
             return _NO_MATCH
 
-        async for chunk in response.aiter_bytes():
-            received += len(chunk)
-            if received > MAX_RESPONSE_BYTES:
-                raise McpProtocolError(
-                    f"MCP server '{self.name}' SSE response exceeded "
-                    f"{MAX_RESPONSE_BYTES} bytes during {operation}."
-                )
-            buffer.extend(chunk)
-            while True:
-                newline = buffer.find(b"\n")
-                if newline == -1:
-                    break
-                raw_line = bytes(buffer[:newline])
-                del buffer[: newline + 1]
-                line = raw_line.rstrip(b"\r").decode("utf-8", "replace")
-                outcome = await handle_line(line)
-                if outcome is not _NO_MATCH:
-                    return outcome
-        if buffer:
-            line = bytes(buffer).rstrip(b"\r").decode("utf-8", "replace")
+        async for line in self._iter_sse_lines(response, operation):
             outcome = await handle_line(line)
             if outcome is not _NO_MATCH:
                 return outcome

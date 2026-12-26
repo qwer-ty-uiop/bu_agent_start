@@ -26,17 +26,22 @@ The server listens on http://127.0.0.1:8765/mcp by default. Point
 
 Safety notes:
 - The ``query`` tool accepts only a single standard-SQL ``SELECT`` or
-  ``WITH ... SELECT`` statement. Database-specific syntax is not supported.
-  Write/DDL keywords, multiple statements, ``SELECT ... INTO`` and similar
-  constructs are rejected before execution.
+  ``WITH ... SELECT`` statement. The validator targets standard SQL only:
+  database-specific syntax such as MySQL ``#`` comments, backslash-escaped
+  quotes or ``/*! ... */`` executable comments is not recognised (and
+  ``/*!`` comments are rejected). Write/DDL keywords, multiple statements,
+  ``SELECT ... INTO`` and similar constructs are rejected before execution.
 - Read-only enforcement lives in the database session: SQLite sets
   ``PRAGMA query_only=ON``; PostgreSQL/MySQL/MariaDB start transactions as
   read-only; other dialects have no session switch and should use a
   SELECT-only database account. Every request rolls back when done.
 - Use a database account that only has SELECT privileges as a second layer
   of defence.
-- Row count, field size, total result size, concurrent queries and query
-  duration are bounded.
+- Row count, field size, total result size and concurrent queries are
+  bounded; rows are fetched one at a time so the size budget stops reading
+  early. Query duration is bounded on SQLite, PostgreSQL, MySQL and MariaDB
+  (about 10 seconds per request, metadata calls included); other dialects
+  have no portable timeout switch.
 """
 
 from __future__ import annotations
@@ -259,10 +264,12 @@ def _strip_literals_and_comments(sql: str) -> str:
     """Blank out quoted values, quoted identifiers and comments.
 
     The returned string keeps statement punctuation (including semicolons)
-    that appears outside literals/comments. This server targets standard SQL;
-    the scanner tolerates common quoting styles (single/double/backtick/bracket
-    identifiers, -- / # / /* */ comments) so standard string literals and
-    comments are never mistaken for SQL keywords.
+    that appears outside literals/comments. This server targets standard SQL
+    only: string literals escape a quote by doubling it (``''``), a backslash
+    is an ordinary character, ``#`` is not a comment marker, and the
+    database-specific ``/*! ... */`` executable comment is rejected. Quoted
+    identifier styles that some dialects use (double quotes, brackets or
+    backticks) are still skipped so their content is never read as SQL.
     """
     out: list[str] = []
     i = 0
@@ -279,19 +286,17 @@ def _strip_literals_and_comments(sql: str) -> str:
             continue
 
         if ch == "/" and nxt == "*":
+            if i + 2 < n and sql[i + 2] == "!":
+                raise ToolError(
+                    "MySQL-style executable comments (/*! ... */) are not standard SQL "
+                    "and are not supported."
+                )
             i += 2
             while i < n and not (sql[i] == "*" and i + 1 < n and sql[i + 1] == "/"):
                 i += 1
             if i >= n:
                 raise ToolError("Unterminated /* ... */ comment in SQL.")
             i += 2
-            out.append(" ")
-            continue
-
-        if ch == "#":
-            i += 1
-            while i < n and sql[i] not in "\r\n":
-                i += 1
             out.append(" ")
             continue
 
@@ -308,9 +313,6 @@ def _strip_literals_and_comments(sql: str) -> str:
                     i += 1
                     closed = True
                     break
-                if current == "\\" and quote == "'" and i + 1 < n:
-                    i += 2
-                    continue
                 i += 1
             if not closed:
                 raise ToolError(f"Unterminated quoted value in SQL ({quote}...).")
@@ -378,16 +380,14 @@ def validate_read_only_sql(sql: str) -> str:
 
 
 def _escape_colons(segment: str) -> str:
-    """Escape ':' as '\\:' for SQLAlchemy text(), leaving already escaped ones."""
-    out: list[str] = []
-    previous = ""
-    for char in segment:
-        if char == ":" and previous != "\\":
-            out.append("\\:")
-        else:
-            out.append(char)
-        previous = char
-    return "".join(out)
+    """Escape every ':' as '\\:' for SQLAlchemy ``text()``.
+
+    SQLAlchemy turns ``\\:`` back into ``:`` when compiling, so escaping every
+    colon (even one already preceded by a backslash) preserves both the colon
+    and any literal backslashes: ``'a\\:b'`` becomes ``'a\\\\:b'``, which
+    compiles to ``'a\\:b'`` again.
+    """
+    return segment.replace(":", "\\:")
 
 
 def _escape_bind_colons(sql: str) -> str:
@@ -395,7 +395,9 @@ def _escape_bind_colons(sql: str) -> str:
 
     SQLAlchemy's ``text()`` treats every ``:name`` as a bind parameter, even
     inside string literals such as ``SELECT ':foo'``. Escaping those colons to
-    ``\\:`` keeps real ``:param`` placeholders in SQL code intact.
+    ``\\:`` keeps real ``:param`` placeholders in SQL code intact. The scanner
+    follows the same standard-SQL rules as the validator: no ``#`` comments
+    and no backslash escapes inside string literals.
     """
     out: list[str] = []
     i = 0
@@ -422,14 +424,6 @@ def _escape_bind_colons(sql: str) -> str:
             out.append(_escape_colons(sql[start:i]))
             continue
 
-        if ch == "#":
-            start = i
-            i += 1
-            while i < n and sql[i] not in "\r\n":
-                i += 1
-            out.append(_escape_colons(sql[start:i]))
-            continue
-
         if ch in ("'", '"', "`"):
             quote = ch
             start = i
@@ -442,9 +436,6 @@ def _escape_bind_colons(sql: str) -> str:
                         continue
                     i += 1
                     break
-                if current == "\\" and quote == "'" and i + 1 < n:
-                    i += 2
-                    continue
                 i += 1
             out.append(_escape_colons(sql[start:i]))
             continue
@@ -586,6 +577,10 @@ class DatabaseTools:
         return dialect_name in _READ_ONLY_SESSION_STATEMENTS
 
     @staticmethod
+    def query_timeout_supported(dialect_name: str) -> bool:
+        return dialect_name == "sqlite" or dialect_name in _QUERY_TIMEOUT_STATEMENTS
+
+    @staticmethod
     def _apply_read_only(conn) -> None:
         """Switch the session to read-only and commit the setup transaction.
 
@@ -603,13 +598,16 @@ class DatabaseTools:
     def _connect(self):
         with self._engine.connect() as conn:
             self._apply_read_only(conn)
-            try:
-                yield conn
-            finally:
+            # Every tool (including metadata inspection) runs under the
+            # timeout guard.
+            with self._query_timeout(conn):
                 try:
-                    conn.rollback()
-                except Exception:
-                    pass
+                    yield conn
+                finally:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
 
     @contextmanager
     def _query_timeout(self, conn):
@@ -752,36 +750,50 @@ class DatabaseTools:
         try:
             try:
                 with self._connect() as conn:
-                    with self._query_timeout(conn):
-                        result = conn.execute(text(escaped), params)
+                    result = conn.execute(text(escaped), params)
+                    try:
                         if not result.returns_rows:
                             raise ToolError(
                                 "The statement did not return rows; only SELECT queries are supported."
                             )
                         columns = list(result.keys())
-                        fetched = result.fetchmany(limit + 1)
+                        rows: list[list[Any]] = []
+                        truncated_by_limit = False
+                        truncated_by_size = False
+                        budget = MAX_RESULT_BYTES
+
+                        # Fetch row by row so an oversized result stops reading
+                        # as soon as the byte budget is exhausted instead of
+                        # materialising up to limit + 1 raw rows first.
+                        while len(rows) < limit:
+                            batch = result.fetchmany(1)
+                            if not batch:
+                                break
+                            row = [_json_value(value) for value in batch[0]]
+                            row_bytes = len(
+                                json.dumps(row, ensure_ascii=False).encode("utf-8")
+                            )
+                            if row_bytes > budget:
+                                truncated_by_size = True
+                                break
+                            rows.append(row)
+                            budget -= row_bytes
+                        if not truncated_by_size and len(rows) == limit:
+                            if result.fetchmany(1):
+                                truncated_by_limit = True
+                    finally:
+                        close = getattr(result, "close", None)
+                        if close is not None:
+                            close()
             except SQLAlchemyError as exc:
                 raise ToolError(f"Query failed: {self.error_text(exc)}") from None
         finally:
             self._query_slots.release()
 
-        truncated_by_limit = len(fetched) > limit
-        rows: list[list[Any]] = []
-        truncated_by_size = False
-        budget = MAX_RESULT_BYTES
-        for raw_row in fetched[:limit]:
-            row = [_json_value(value) for value in raw_row]
-            row_bytes = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
-            if row_bytes > budget:
-                truncated_by_size = True
-                break
-            rows.append(row)
-            budget -= row_bytes
-        truncated = truncated_by_limit or truncated_by_size
-        if truncated_by_limit:
-            truncated_reason = "limit"
-        elif truncated_by_size:
+        if truncated_by_size:
             truncated_reason = "size"
+        elif truncated_by_limit:
+            truncated_reason = "limit"
         else:
             truncated_reason = None
         return json.dumps(
@@ -789,7 +801,7 @@ class DatabaseTools:
                 "columns": columns,
                 "rows": rows,
                 "row_count": len(rows),
-                "truncated": truncated,
+                "truncated": truncated_reason is not None,
                 "truncated_reason": truncated_reason,
             },
             ensure_ascii=False,
@@ -1216,6 +1228,7 @@ def main(argv: list[str] | None = None) -> int:
         with engine.connect() as conn:
             DatabaseTools._apply_read_only(conn)
             read_only_enforced = DatabaseTools.read_only_supported(conn.dialect.name)
+            timeout_enforced = DatabaseTools.query_timeout_supported(conn.dialect.name)
             dialect_name = conn.dialect.name
     except Exception as exc:
         message = _redact(str(exc), database_url)
@@ -1248,6 +1261,14 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"warning: database dialect '{dialect_name}' has no session-level read-only "
             "switch; use an account with SELECT privileges only.",
+            file=sys.stderr,
+        )
+    if timeout_enforced:
+        print(f"Query timeout: {QUERY_TIMEOUT_SECONDS:g}s ({dialect_name})")
+    else:
+        print(
+            f"warning: database dialect '{dialect_name}' has no query timeout switch; "
+            "long-running queries are not interrupted.",
             file=sys.stderr,
         )
     sys.stdout.flush()

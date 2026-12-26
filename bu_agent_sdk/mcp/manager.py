@@ -175,19 +175,28 @@ class McpManager:
         state.connected = True
 
     async def _discard(self, state: McpServerState) -> None:
-        """Close and detach a state's client after a failed/cancelled connect."""
-        client = state.client
-        state.client = None
+        """Close a state's client after a failed/cancelled connect.
+
+        The reference is detached only after closing finishes, so a second
+        cancellation during ``aclose()`` leaves the client reachable for the
+        outer ``aclose()`` to retry.
+        """
         state.connected = False
-        if client is not None:
-            await client.aclose()
+        client = state.client
+        if client is None:
+            return
+        await client.aclose()
+        if state.client is client:
+            state.client = None
 
     async def aclose(self) -> None:
         """Terminate MCP sessions and release HTTP connections (best effort)."""
         clients = [state.client for state in self._states if state.client is not None]
+        if clients:
+            await asyncio.gather(
+                *(client.aclose() for client in clients), return_exceptions=True
+            )
         for state in self._states:
             state.client = None
             state.connected = False
-        if clients:
-            await asyncio.gather(*(client.aclose() for client in clients), return_exceptions=True)
         self._connected = False

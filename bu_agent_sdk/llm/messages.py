@@ -386,6 +386,13 @@ class ToolMessage(_MessageBase):
 	The original content remains intact in the message for debugging/logging.
 	"""
 
+	placeholder: str | None = None
+	"""Short replacement shown to the model when content is destroyed.
+
+	Carries key metadata such as the tool name, original size and a preview so
+	important facts survive after the full output is dropped from context.
+	"""
+
 	@property
 	def text(self) -> str:
 		"""Extract text content from the message."""

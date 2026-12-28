@@ -3,6 +3,16 @@ Compaction service for managing conversation context.
 
 This service monitors token usage and automatically compresses conversation
 history when it approaches the model's context window limit.
+
+The strategy is modeled after Codex's checkpoint compaction:
+1. Summarize older history into a concise handoff summary (progress, key
+   decisions, constraints, next steps, critical references).
+2. Mark summaries with a stable prefix so repeated compactions merge/update the
+   previous summary instead of keeping duplicate summaries.
+3. Retain recent conversation turns within a token budget so exact user
+   requests and tool results survive alongside the summary.
+4. Deduplicate and truncate oversized tool results in the summarization input,
+   and drop the oldest turns if the summarization request itself is too large.
 """
 
 from __future__ import annotations
@@ -13,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from bu_agent_sdk.agent.compaction.models import (
+    SUMMARY_PREFIX,
     CompactionConfig,
     CompactionResult,
     TokenUsage,
@@ -20,6 +31,8 @@ from bu_agent_sdk.agent.compaction.models import (
 from bu_agent_sdk.llm.messages import (
     AssistantMessage,
     BaseMessage,
+    SystemMessage,
+    ToolMessage,
     UserMessage,
 )
 
@@ -33,6 +46,127 @@ log = logging.getLogger(__name__)
 # Default context window if model info not available
 DEFAULT_CONTEXT_WINDOW = 128_000
 
+# Placeholder used when a tool result has been destroyed to save context.
+COMPACTED_TOOL_PLACEHOLDER = "<removed to save context>"
+
+# Only deduplicate tool results long enough to matter; short acknowledgements
+# ("ok", "Exit code: 0") are cheaper to keep than to replace with a marker.
+MIN_DEDUPE_CHARS = 80
+
+# Reserve tokens for the summary prompt, response and serialization overhead.
+SUMMARY_RESERVE_TOKENS = 4_096
+
+# Minimum useful size for a retained or truncated message.
+MIN_TRUNCATED_CHARS = 64
+
+_CONTEXT_WINDOW_ERROR_MARKERS = (
+    "context length",
+    "context window",
+    "context_length_exceeded",
+    "maximum context",
+    "max context",
+    "too many tokens",
+    "token limit",
+    "prompt is too long",
+    "input is too long",
+    "reduce the length",
+)
+
+
+def approx_token_count(text: str) -> int:
+    """Cheap token estimate based on UTF-8 bytes (~4 bytes per token)."""
+    if not text:
+        return 0
+    return max(1, len(text.encode("utf-8")) // 4)
+
+
+def is_summary_message(text: str) -> bool:
+    """Return True when text is a compaction summary produced by this service."""
+    return text.startswith(SUMMARY_PREFIX)
+
+
+def _message_text(message: BaseMessage) -> str:
+    """Return the model-visible text of a message.
+
+    Destroyed tool messages retain their full content in memory for debugging,
+    but the model only sees the short placeholder.
+    """
+    if isinstance(message, ToolMessage) and message.destroyed:
+        return message.placeholder or COMPACTED_TOOL_PLACEHOLDER
+    return getattr(message, "text", "") or ""
+
+
+def estimate_message_tokens(message: BaseMessage) -> int:
+    """Estimate tokens for one message including tool call metadata."""
+    tokens = approx_token_count(_message_text(message)) + 4
+    if isinstance(message, AssistantMessage) and message.tool_calls:
+        for call in message.tool_calls:
+            tokens += approx_token_count(call.function.name)
+            tokens += approx_token_count(call.function.arguments)
+            tokens += 8
+    return tokens
+
+
+def truncate_middle(text: str, max_chars: int) -> str:
+    """Keep the head and tail of text, marking the omitted middle."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    marker = f"\n... [truncated {len(text) - max_chars} chars] ...\n"
+    if max_chars <= len(marker) + 16:
+        return text[:max_chars]
+    keep = max_chars - len(marker)
+    head = keep // 2
+    tail = keep - head
+    return text[:head] + marker + (text[-tail:] if tail else "")
+
+
+def _copy_with_text(message: BaseMessage, text: str) -> BaseMessage:
+    if isinstance(message, ToolMessage):
+        return message.model_copy(
+            update={
+                "content": text,
+                "destroyed": False,
+                "placeholder": None,
+            }
+        )
+    return message.model_copy(update={"content": text})
+
+
+def _repair_message_sequence(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """Drop orphan tool results and incomplete assistant tool-call blocks."""
+    result: list[BaseMessage] = []
+    pending: set[str] = set()
+    assistant_idx = 0
+
+    def drop_incomplete() -> None:
+        nonlocal pending
+        if pending:
+            del result[assistant_idx:]
+            pending = set()
+
+    for message in messages:
+        if isinstance(message, AssistantMessage) and message.tool_calls:
+            drop_incomplete()
+            assistant_idx = len(result)
+            result.append(message)
+            pending = {call.id for call in message.tool_calls}
+        elif isinstance(message, ToolMessage):
+            if message.tool_call_id in pending:
+                pending.discard(message.tool_call_id)
+                result.append(message)
+        else:
+            drop_incomplete()
+            result.append(message)
+    drop_incomplete()
+    return result
+
+
+def _is_context_window_error(exc: Exception) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in text for marker in _CONTEXT_WINDOW_ERROR_MARKERS)
+
 
 @dataclass
 class CompactionService:
@@ -40,9 +174,11 @@ class CompactionService:
 
     The service monitors token usage after each LLM response and triggers
     compaction when the threshold is exceeded. During compaction:
-    1. The conversation history is sent to an LLM with a summary prompt
-    2. The LLM generates a structured summary
-    3. The entire message history is replaced with the summary
+    1. Older conversation history is sent to an LLM with a handoff summary prompt
+    2. The LLM generates a concise structured summary
+    3. Old history is replaced by the summary plus recent retained turns
+    4. The summary is prefixed with ``SUMMARY_PREFIX`` so later compactions
+       recognize and update it instead of duplicating it
 
     The threshold is calculated dynamically based on the model's context window:
     threshold = context_window * threshold_ratio
@@ -161,10 +297,12 @@ class CompactionService:
         """Perform compaction on the message history.
 
         This method:
-        1. Prepares the messages for summarization (removing pending tool calls)
-        2. Appends the summary prompt as a user message
-        3. Calls the LLM to generate a summary
-        4. Extracts the summary and returns it
+        1. Prepares the messages for summarization (dedupe/truncate tool results)
+        2. Pre-trims oldest turns if the estimated input exceeds the context window
+        3. Appends the summary prompt as a user message
+        4. Calls the LLM to generate a summary, retrying by dropping the oldest
+           turn when the provider reports a context-window error
+        5. Extracts the summary and returns it
 
         Args:
                 messages: The current message history to compact.
@@ -191,18 +329,57 @@ class CompactionService:
         )
 
         # Prepare messages for summarization
-        prepared_messages = self._prepare_messages_for_summary(messages)
+        history = self._prepare_messages_for_summary(messages)
 
-        # Add the summary prompt
-        prepared_messages.append(UserMessage(content=self.config.summary_prompt))
+        # Pre-trim when the estimated request is close to the context window.
+        try:
+            context_limit = await self.get_model_context_limit(model.model)
+            reserve = min(
+                SUMMARY_RESERVE_TOKENS, max(256, context_limit // 4)
+            )
+            max_input_tokens = max(
+                256,
+                context_limit
+                - reserve
+                - approx_token_count(self.config.summary_prompt),
+            )
+            history = self._trim_messages_to_budget(history, max_input_tokens)
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            log.debug("Failed to pre-trim compaction input: %s", exc)
 
-        # Generate the summary
-        response = await model.ainvoke(messages=prepared_messages)
+        response = None
+        retries = max(1, self.config.summary_retry_limit)
+        for attempt in range(retries):
+            request_messages = [
+                *history,
+                UserMessage(content=self.config.summary_prompt),
+            ]
+            try:
+                response = await model.ainvoke(messages=request_messages)
+                break
+            except Exception as exc:
+                if not _is_context_window_error(exc) or attempt >= retries - 1:
+                    raise
+                trimmed = self._drop_oldest_turn(history)
+                if trimmed is None:
+                    raise
+                log.warning(
+                    "Summarization request exceeded context window; dropped oldest "
+                    "history item and retrying (%d/%d).",
+                    attempt + 1,
+                    retries,
+                )
+                history = trimmed
+
+        if response is None:  # pragma: no cover - loop always returns or raises
+            raise RuntimeError("Compaction request completed without a response")
 
         summary_text = response.content or ""
 
         # Extract summary from tags if present
         extracted_summary = self._extract_summary(summary_text)
+        if not extracted_summary:
+            extracted_summary = "(no summary available)"
 
         new_tokens = response.usage.completion_tokens if response.usage else 0
 
@@ -231,8 +408,8 @@ class CompactionService:
 
         Returns:
                 A tuple of (new_messages, result) where new_messages is either
-                the original messages (if no compaction) or a single summary
-                message (if compacted).
+                the original messages (if no compaction) or retained recent
+                messages plus the summary message (if compacted).
         """
         model = llm or self.llm
         if model is None:
@@ -243,24 +420,176 @@ class CompactionService:
 
         result = await self.compact(messages, llm)
 
-        # Replace entire history with summary as a user message
-        # This matches the Anthropic SDK behavior
-        new_messages: list[BaseMessage] = [
-            UserMessage(content=result.summary or ""),
-        ]
-
+        new_messages = self.create_compacted_messages(
+            result.summary or "", history=messages
+        )
+        retained = sum(
+            1
+            for msg in new_messages
+            if not (
+                isinstance(msg, UserMessage)
+                and is_summary_message(msg.text)
+            )
+        )
+        history_count = sum(
+            1 for msg in messages if not isinstance(msg, SystemMessage)
+        )
+        result.retained_messages = retained
+        result.removed_messages = max(0, history_count - retained)
         return new_messages, result
 
-    def create_compacted_messages(self, summary: str) -> list[BaseMessage]:
-        """Create a new message list from a summary.
+    def create_compacted_messages(
+        self,
+        summary: str,
+        history: list[BaseMessage] | None = None,
+    ) -> list[BaseMessage]:
+        """Create a new message list from a summary and retained recent turns.
+
+        The summary is placed last and prefixed with ``SUMMARY_PREFIX`` (matching
+        Codex's checkpoint format), so the next compaction can recognize and
+        merge it instead of duplicating it. Recent turns within
+        ``retained_context_tokens`` are kept before the summary so exact user
+        requests and tool results are not lost to summarization.
 
         Args:
-                summary: The summary text to use as the new conversation start.
+                summary: The summary text to use as the conversation checkpoint.
+                history: Original history used to select recent messages to keep.
 
         Returns:
-                A list containing a single user message with the summary.
+                A list of messages: retained recent messages followed by the
+                prefixed summary user message.
         """
-        return [UserMessage(content=summary)]
+        summary_body = summary or "(no summary available)"
+        summary_message = UserMessage(
+            content=f"{SUMMARY_PREFIX}\n{summary_body}"
+        )
+        if not history:
+            return [summary_message]
+
+        retained = self._select_retained_messages(history)
+        return [*retained, summary_message]
+
+    def _select_retained_messages(
+        self,
+        history: list[BaseMessage],
+    ) -> list[BaseMessage]:
+        """Keep recent complete turns within the configured token budget."""
+        budget = self.config.retained_context_tokens
+        if budget <= 0:
+            return []
+
+        candidates: list[BaseMessage] = []
+        for message in history:
+            if isinstance(message, SystemMessage):
+                continue
+            if isinstance(message, UserMessage) and is_summary_message(
+                message.text
+            ):
+                # Old summaries are superseded by the new summary.
+                continue
+            candidates.append(message)
+
+        if self.config.dedupe_tool_results:
+            candidates = self._dedupe_tool_results(candidates)
+
+        # Split into turn segments starting at each real user message.
+        segments: list[list[BaseMessage]] = []
+        current: list[BaseMessage] = []
+        for message in candidates:
+            if isinstance(message, UserMessage):
+                if current:
+                    segments.append(current)
+                current = [message]
+            elif current:
+                current.append(message)
+            else:
+                # Leading non-user messages (rare) form their own segment.
+                current = [message]
+        if current:
+            segments.append(current)
+
+        selected: list[list[BaseMessage]] = []
+        remaining = budget
+        for segment in reversed(segments):
+            if remaining <= 0:
+                break
+            segment_tokens = sum(estimate_message_tokens(m) for m in segment)
+            if segment_tokens <= remaining:
+                selected.append(segment)
+                remaining -= segment_tokens
+            else:
+                # Only trim the newest turn when it alone exceeds the budget;
+                # older turns that no longer fit are dropped as a whole instead
+                # of keeping a fragment that duplicates the summary.
+                if not selected:
+                    fitted = self._fit_segment_to_budget(segment, remaining)
+                    if fitted:
+                        selected.append(fitted)
+                remaining = 0
+                break
+
+        selected.reverse()
+        retained = [message for segment in selected for message in segment]
+        return _repair_message_sequence(retained)
+
+    def _fit_segment_to_budget(
+        self,
+        segment: list[BaseMessage],
+        budget: int,
+    ) -> list[BaseMessage]:
+        """Trim a single turn so it fits in the remaining token budget."""
+        if budget <= 0:
+            return []
+        trimmed = list(segment)
+
+        for _ in range(64):
+            tokens = sum(estimate_message_tokens(m) for m in trimmed)
+            if tokens <= budget:
+                return trimmed
+            largest_idx = None
+            largest_len = MIN_TRUNCATED_CHARS
+            for idx, message in enumerate(trimmed):
+                text = _message_text(message)
+                if len(text) > largest_len:
+                    largest_len = len(text)
+                    largest_idx = idx
+            if largest_idx is None:
+                break
+            message = trimmed[largest_idx]
+            text = _message_text(message)
+            excess_tokens = max(1, tokens - budget)
+            target_chars = max(
+                MIN_TRUNCATED_CHARS,
+                len(text) - excess_tokens * 4,
+            )
+            if target_chars >= len(text):
+                target_chars = max(MIN_TRUNCATED_CHARS, len(text) - 1)
+            if target_chars >= len(text):
+                break
+            trimmed[largest_idx] = _copy_with_text(
+                message, truncate_middle(text, target_chars)
+            )
+
+        # If truncation is not enough, drop oldest messages but keep valid pairs.
+        while len(trimmed) > 1 and sum(
+            estimate_message_tokens(m) for m in trimmed
+        ) > budget:
+            trimmed = _repair_message_sequence(trimmed[1:])
+            if not trimmed:
+                break
+
+        if not trimmed:
+            return []
+        tokens = sum(estimate_message_tokens(m) for m in trimmed)
+        if tokens > budget:
+            last = trimmed[-1]
+            text = _message_text(last)
+            target_chars = max(16, budget * 4 - 8)
+            if len(text) > target_chars:
+                trimmed[-1] = _copy_with_text(
+                    last, truncate_middle(text, target_chars)
+                )
+        return trimmed
 
     def _prepare_messages_for_summary(
         self,
@@ -268,8 +597,13 @@ class CompactionService:
     ) -> list[BaseMessage]:
         """Prepare messages for summarization.
 
-        This removes tool_calls from the last assistant message to avoid
-        API errors (tool_use requires tool_result which we won't have).
+        - Removes tool_calls from the last assistant message to avoid API errors
+          (tool_use requires tool_result which we won't have).
+        - Collapses older identical tool results into a short marker.
+        - Truncates oversized tool results (head + tail) so raw output does not
+          dominate the summarization input.
+        - Keeps previous summary messages in the input so the new summary can
+          merge and update them instead of duplicating prior decisions.
 
         Args:
                 messages: The original message history.
@@ -280,15 +614,12 @@ class CompactionService:
         if not messages:
             return []
 
-        # Make a copy to avoid modifying the original
         prepared: list[BaseMessage] = []
-
         for i, msg in enumerate(messages):
             is_last = i == len(messages) - 1
-
             if is_last and isinstance(msg, AssistantMessage) and msg.tool_calls:
-                # Remove tool_calls from the last assistant message
-                # Keep the content if there is any text
+                # Remove tool_calls from the last assistant message.
+                # Keep the content if there is any text.
                 if msg.content:
                     prepared.append(
                         AssistantMessage(
@@ -300,7 +631,101 @@ class CompactionService:
             else:
                 prepared.append(msg)
 
+        if self.config.dedupe_tool_results:
+            prepared = self._dedupe_tool_results(prepared)
+        prepared = self._truncate_long_tool_results(
+            prepared, self.config.max_tool_result_chars
+        )
         return prepared
+
+    def _dedupe_tool_results(
+        self,
+        messages: list[BaseMessage],
+    ) -> list[BaseMessage]:
+        """Replace older identical tool results with a compact marker."""
+        result = list(messages)
+        seen: set[tuple[str, str]] = set()
+        for index in range(len(result) - 1, -1, -1):
+            message = result[index]
+            if not isinstance(message, ToolMessage) or message.destroyed:
+                continue
+            if not isinstance(message.content, str):
+                continue
+            text = message.content
+            if len(text) < MIN_DEDUPE_CHARS:
+                continue
+            key = (message.tool_name, text)
+            if key in seen:
+                marker = (
+                    f"[duplicate {message.tool_name} result omitted: "
+                    f"{len(text)} chars identical to a later call]"
+                )
+                result[index] = message.model_copy(
+                    update={
+                        "content": marker,
+                        "destroyed": False,
+                        "placeholder": None,
+                    }
+                )
+            else:
+                seen.add(key)
+        return result
+
+    def _truncate_long_tool_results(
+        self,
+        messages: list[BaseMessage],
+        max_chars: int,
+    ) -> list[BaseMessage]:
+        """Truncate oversized tool results in summarization input."""
+        if max_chars <= 0:
+            return list(messages)
+        result = list(messages)
+        for index, message in enumerate(result):
+            if not isinstance(message, ToolMessage) or message.destroyed:
+                continue
+            if not isinstance(message.content, str):
+                continue
+            if len(message.content) > max_chars:
+                result[index] = message.model_copy(
+                    update={
+                        "content": truncate_middle(message.content, max_chars),
+                        "destroyed": False,
+                        "placeholder": None,
+                    }
+                )
+        return result
+
+    def _trim_messages_to_budget(
+        self,
+        messages: list[BaseMessage],
+        max_tokens: int,
+    ) -> list[BaseMessage]:
+        """Drop oldest turns until the estimated input fits max_tokens."""
+        system = [m for m in messages if isinstance(m, SystemMessage)]
+        rest = [m for m in messages if not isinstance(m, SystemMessage)]
+        if not rest:
+            return messages
+        while (
+            len(rest) > 1
+            and sum(estimate_message_tokens(m) for m in system + rest)
+            > max_tokens
+        ):
+            rest = _repair_message_sequence(rest[1:])
+            if not rest:
+                break
+        return [*system, *rest]
+
+    def _drop_oldest_turn(
+        self,
+        messages: list[BaseMessage],
+    ) -> list[BaseMessage] | None:
+        """Drop the oldest non-system turn; return None when nothing remains."""
+        system = [m for m in messages if isinstance(m, SystemMessage)]
+        rest = [m for m in messages if not isinstance(m, SystemMessage)]
+        if not rest:
+            return None
+        rest = _repair_message_sequence(rest[1:])
+        return [*system, *rest]
 
     def _extract_summary(self, text: str) -> str:
         """Extract summary content from <summary></summary> tags.

@@ -5,6 +5,7 @@ from tools.files import delete, edit, move, read, write
 from tools.sandbox import SandboxContext, SecurityError, get_sandbox_context
 from tools.search import glob_search, grep
 from tools.skill import skill_load
+from tools.subagent import SubagentRuntime, get_subagent_runtime, subagent
 from tools.todos import done, todo_read, todo_write
 
 ALL_TOOLS = [
@@ -18,6 +19,7 @@ ALL_TOOLS = [
     glob_search,
     grep,
     skill_load,
+    subagent,
     todo_read,
     todo_write,
     done,
@@ -38,6 +40,9 @@ __all__ = [
     "glob_search",
     "grep",
     "skill_load",
+    "subagent",
+    "SubagentRuntime",
+    "get_subagent_runtime",
     "todo_read",
     "todo_write",
     "done",

@@ -13,34 +13,33 @@ if TYPE_CHECKING:
 # Default ratio of context window to use before triggering compaction
 DEFAULT_THRESHOLD_RATIO = 0.80
 
-DEFAULT_SUMMARY_PROMPT = """You have been working on the task described above but have not yet completed it. Write a continuation summary that will allow you (or another instance of yourself) to resume work efficiently in a future context window where the conversation history will be replaced with this summary. Your summary should be structured, concise, and actionable. Include:
+# Stable prefix marking a compaction summary. Messages starting with this prefix
+# are treated as summaries (not real user requests): they are excluded from
+# retained recent messages and superseded by the next compaction summary.
+SUMMARY_PREFIX = (
+    "Another language model started to solve this problem and produced a summary "
+    "of its thinking process. You also have access to the state of the tools that "
+    "were used by that language model. Use this to build on the work that has "
+    "already been done and avoid duplicating work. Here is the summary produced by "
+    "the other language model, use the information in this summary to assist with "
+    "your own analysis:"
+)
 
-1. Task Overview
-The user's core request and success criteria
-Any clarifications or constraints they specified
+# Concise handoff prompt modeled after Codex's checkpoint compaction: focus on
+# decisions, constraints and next steps instead of replaying raw tool output.
+DEFAULT_SUMMARY_PROMPT = """You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
 
-2. Current State
-What has been completed so far
-Files created, modified, or analyzed (with paths if relevant)
-Key outputs or artifacts produced
+Include:
+- Current progress and key decisions made (with rationale)
+- Important context, constraints, or user preferences
+- What remains to be done (clear next steps)
+- Any critical data, examples, or references needed to continue (file paths, commands, errors, exact values)
 
-3. Important Discoveries
-Technical constraints or requirements uncovered
-Decisions made and their rationale
-Errors encountered and how they were resolved
-What approaches were tried that didn't work (and why)
-
-4. Next Steps
-Specific actions needed to complete the task
-Any blockers or open questions to resolve
-Priority order if multiple steps remain
-
-5. Context to Preserve
-User preferences or style requirements
-Domain-specific details that aren't obvious
-Any promises made to the user
-
-Be concise but complete - err on the side of including information that would prevent duplicate work or repeated mistakes. Write in a way that enables immediate resumption of the task.
+Rules:
+- Be concise, structured, and actionable.
+- If an earlier compaction summary is present, merge and update it instead of repeating it; do not duplicate facts across sections.
+- Do not copy raw tool output or logs; keep only conclusions, exact paths/commands/values that matter, and unresolved errors.
+- Drop stale or superseded details.
 
 Wrap your summary in <summary></summary> tags."""
 
@@ -60,6 +59,15 @@ class CompactionConfig:
             summary_prompt: Custom prompt for summary generation.
             context_window: Optional explicit context window in tokens. When set it
                     overrides the pricing-table lookup (and avoids the default fallback).
+            retained_context_tokens: Token budget for recent messages kept after
+                    compaction (0 keeps only the summary). Recent turns preserve
+                    exact user requests and tool results the summary may compress away.
+            max_tool_result_chars: Per tool result character cap when preparing
+                    summarization input or trimming retained context.
+            dedupe_tool_results: Collapse older identical tool results when preparing
+                    summarization input and retained context.
+            summary_retry_limit: Max retries when the summarization request itself
+                    exceeds the model context window (oldest items are dropped each retry).
     """
 
     enabled: bool = True
@@ -67,6 +75,10 @@ class CompactionConfig:
     model: str | None = None
     summary_prompt: str = DEFAULT_SUMMARY_PROMPT
     context_window: int | None = None
+    retained_context_tokens: int = 20_000
+    max_tool_result_chars: int = 4_000
+    dedupe_tool_results: bool = True
+    summary_retry_limit: int = 5
 
 
 @dataclass
@@ -78,12 +90,16 @@ class CompactionResult:
             original_tokens: Token count before compaction.
             new_tokens: Token count after compaction (estimated from summary output tokens).
             summary: The generated summary text (if compaction was performed).
+            retained_messages: Number of recent history messages kept alongside the summary.
+            removed_messages: Number of history messages replaced by the summary.
     """
 
     compacted: bool
     original_tokens: int = 0
     new_tokens: int = 0
     summary: str | None = None
+    retained_messages: int = 0
+    removed_messages: int = 0
 
 
 @dataclass

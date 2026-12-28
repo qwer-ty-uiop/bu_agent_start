@@ -84,6 +84,8 @@ python main.py --temperature 0.2 --max-tokens 4096  # 覆盖采样参数
 
 **交互反馈**　每轮结束后显示本轮与累计 Token 用量、待办进度；运行中按 `Ctrl+C` 可中断当前任务（已完成的部分会保留并写入会话，便于继续），按 `Ctrl+D` 或输入 `exit` 退出。
 
+**折叠显示**　交互界面使用全屏 TUI，启动时显示 Welcome 面板与工作区/模型/工具信息。模型思考与工具调用默认折叠为单行摘要，避免输出刷屏。工具调用分两级折叠：第一次展开只显示运行细节（`Args` 参数），返回结果仍保持折叠为一行 `Result` 摘要，再次点击/按 `Enter` 才展开结果正文；收起工具块后结果会自动恢复折叠。用鼠标点击摘要行或展开后的内容即可展开或收起；也可以用 `↑` / `↓` 在可折叠块、已展开工具块的结果摘要与底部输入框之间移动选中光标（会自动滚动到选中目标）：选中目标时按 `Enter` 展开或收起，选中输入框时输入并 `Enter` 发送（开始输入会自动把光标移回输入框）。内容超出屏幕后可用鼠标滚轮、`PageUp` / `PageDown` 翻页，输入框为空时 `Home` / `End`（或任意时刻 `Ctrl+Home` / `Ctrl+End`）跳到顶部/底部；滚动查看历史时不会自动跟随新输出，回到底部或发送新消息后恢复自动跟随。`Ctrl+C` 在输入框有内容时先清空输入，输入为空时中断正在运行的任务。非 TTY 环境（如管道输入）自动回退为逐行输入模式，并输出折叠后的纯文本摘要。
+
 **使用范围**　文件工具（`read`/`write`/`edit`/`delete`/`move`/`glob_search`/`grep`）只做路径范围检查，把操作限制在工作区目录内；这不是操作系统级安全边界。命令工具 `bash` 以当前用户权限执行任意命令，不受该路径检查约束。工具结果可能发送至模型服务。请在隔离的测试环境中使用，避免接触敏感文件。
 
 ## 一轮对话如何运行
@@ -92,8 +94,9 @@ python main.py --temperature 0.2 --max-tokens 4096  # 覆盖采样参数
 
 ## 上下文管理
 
-- **工具结果保留**：`glob_search`、`grep`、`bash`、`bash_poll` 以及 MCP 工具的结果标记为 `ephemeral`，上下文中只保留每个工具最近若干条输出，更早的结果折叠为 `<removed to save context>`，减少重复内容；`read` 等作为编辑依据的工具结果始终完整保留。
-- **长对话压缩**：当 token 用量达到模型上下文窗口的 80% 时自动压缩历史，生成结构化摘要（含任务目标、已完成工作、关键决策、下一步与需保留的上下文）；压缩后保留 System Prompt 以维持工作目录、工具规范与 Skill/MCP 上下文。上下文窗口优先取 `--context-window` / `LLM_CONTEXT_WINDOW`，其次查询模型价格表（`max_input_tokens` 或 `max_tokens`），都取不到时回退 128000 并打印一次告警。
+- **工具结果保留**：`glob_search`、`grep`、`bash`、`bash_poll` 以及 MCP 工具的结果标记为 `ephemeral`，每个工具只保留最近若干条输出，并受全局字符预算约束，超出的旧结果折叠为带工具名、原始大小与开头预览的占位符；完全相同的长工具结果只保留最新一份，旧副本折叠为重复标记。`read` 等作为编辑依据的工具结果默认保留原文，但重复读取同一内容时也会折叠旧副本。若配置了 `ephemeral_storage_path`，完整输出会先落盘再折叠。
+- **压缩输入清理**：生成摘要前会折叠重复的长工具结果、把超长工具结果截断为「开头 + 结尾 + 省略标记」，并在预估输入接近上下文窗口时从最旧的完整轮次开始丢弃；如果模型仍返回上下文超限错误，会继续丢弃最旧轮次并重试。
+- **长对话压缩**：当 token 用量达到模型上下文窗口的 80% 时自动压缩历史。摘要采用交接式提示词，聚焦当前进度与关键决策、约束与用户偏好、下一步、关键路径/命令/错误等引用，并明确要求合并更新旧摘要、不复制原始工具输出、不跨章节重复事实。摘要消息带有固定前缀（`SUMMARY_PREFIX`），用于识别和去重，后续压缩会合并更新而不是保留多份旧摘要。压缩后保留 System Prompt，并额外保留近期若干轮对话（默认约 20000 tokens，可用 `CompactionConfig.retained_context_tokens` 调整），避免精确请求和近期工具结果被摘要丢失；上下文窗口优先取 `--context-window` / `LLM_CONTEXT_WINDOW`，其次查询模型价格表（`max_input_tokens` 或 `max_tokens`），都取不到时回退 128000 并打印一次告警。
 
 ## 内置工具
 
@@ -103,6 +106,7 @@ python main.py --temperature 0.2 --max-tokens 4096  # 覆盖采样参数
 | `read`、`write`、`edit`、`delete`、`move` | 读取、写入、替换、删除或移动文件 |
 | `bash`、`bash_poll` | 调用系统 Shell 执行命令，轮询或取消后台会话 |
 | `skill_load` | 按需加载 Skill 的 `SKILL.md` 或附属资源，超长内容按行分页续读 |
+| `subagent` | 把独立子任务委派给隔离子代理，返回最终报告 |
 | `todo_read`、`todo_write` | 查看和更新待办事项 |
 | `done` | 标记任务完成 |
 
@@ -116,6 +120,7 @@ python main.py --temperature 0.2 --max-tokens 4096  # 覆盖采样参数
 - `bash`：分别返回退出码、STDOUT、STDERR，支持 `timeout`、`yield_time` 与 `max_output_chars`，输出头尾保留并自动检测编码；超过 `yield_time` 仍在运行的命令转入后台并返回 `session_id`。
 - `bash_poll`：按 `session_id` 获取后台命令的新输出与状态，传 `cancel=True` 终止进程。
 - `skill_load`：按技能名加载 `SKILL.md`（省略 `resource`），或传相对路径读取 `templates/`、`references/` 等附属资源；路径限制在该技能目录内。正文超过 12000 字符时按行返回首批内容并给出下一 `offset` 续读提示（`offset` 从 1 开始）；单行本身超过一页时用 `char_offset` 在该行内继续，直到整行读完。无需依赖 `read`，沙盒外的内置 Skill 也能完整读取。
+- `subagent`：`prompt` 传入完整自包含的子任务说明，可选 `description` 作为任务标签、`mode="general"`（默认，可读写文件/执行命令）或 `mode="explore"`（只读：`read`/`glob_search`/`grep`/`skill_load`）、`max_steps`（默认 40，上限 200）。子代理拥有独立消息历史、独立 todo 与独立 bash 后台会话，共享同一工作区，不能递归调用 `subagent`；结束后只把最终报告返回给父代理（超长时保留头尾并截断为 12000 字符）。父代理在子代理执行期间会阻塞其他工具调用，避免并发写冲突。
 - `todo_read` / `todo_write` / `done`：待办项需包含 `content`、`status`（`pending`/`in_progress`/`completed`，最多一项进行中）、`activeForm`，非法数据整批拒绝；`done` 汇总已完成与仍待处理的事项。
 
 ### 性能要点
@@ -125,7 +130,7 @@ python main.py --temperature 0.2 --max-tokens 4096  # 覆盖采样参数
 - **read 执行**：纯 LF 的 UTF-8 文件按 `offset` 从较近的一端切片，不构造整份行列表；CRLF / 特殊分隔符文件保持 `splitlines()` 语义；小文件同步读取，大文件放到线程池执行；`read_text_safe` 直接接受字符串路径并 `open()`，避免逐文件构造 `Path`。
 - **edit 执行**：用 `str.count` 统计匹配次数、只计算需要展示的行号；diff 仅比较改动附近的一小段并修正 hunk 行号，不再对整份大文件做序列比较；LF 文件跳过换行归一化与多趟换行统计的快速路径。
 - **工具框架**：`@tool` 在构造时缓存函数签名与类型注解，每次调用不再重复执行 `inspect.signature` / `get_type_hints`；文件与搜索类阻塞操作通过 `asyncio.to_thread` 执行，使同一轮的多个工具调用可以并发运行。
-- **并发写安全**：同一轮的多个工具调用仍会并发执行，但按工具声明区分共享/独占：`read`、`glob_search`、`grep`、`skill_load`、`todo_read` 只读，可彼此并行；`write`、`edit`、`delete`、`move`、`bash` 和 MCP 工具默认独占执行，独占期间不运行其他工具，因此并发编辑同一文件不会丢更新。门控只在当前进程内生效，不锁文件或目录，不影响其他进程或客户端。
+- **并发写安全**：同一轮的多个工具调用仍会并发执行，但按工具声明区分共享/独占：`read`、`glob_search`、`grep`、`skill_load`、`todo_read` 只读，可彼此并行；`write`、`edit`、`delete`、`move`、`bash` 和 MCP 工具默认独占执行，独占期间不运行其他工具，因此并发编辑同一文件不会丢更新。门控按 Agent 实例隔离，子代理使用自己的门控，不会与父代理互相阻塞；门控只在当前进程内生效，不锁文件或目录，不影响其他进程或客户端。
 
 ## Skill 系统
 
@@ -319,6 +324,7 @@ python -m pip install -e ".[observability]"      # Laminar (lmnr) 追踪；未�
 | `tests/` | pytest 单元测试 |
 | `cli/app.py` | 接收终端输入，展示执行事件 |
 | `tools/__init__.py` | 汇总注册工具 |
+| `tools/subagent.py` | 子代理工具、工具集裁剪与独立上下文创建 |
 | `tools/sandbox.py` | 管理工作目录和路径检查 |
 | `tools/common.py` | 编码检测、截断控制与唯一匹配替换内核 |
 | `bu_agent_sdk/agent/service.py` | 协调模型请求、工具执行和上下文管理 |

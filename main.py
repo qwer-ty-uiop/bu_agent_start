@@ -28,6 +28,7 @@ import asyncio
 import logging
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -54,7 +55,13 @@ from bu_agent_sdk.skills import (
 )
 from bu_agent_sdk.tools import Tool
 from cli.app import BuAgentCLI
-from tools import ALL_TOOLS, SandboxContext, get_sandbox_context
+from tools import (
+    ALL_TOOLS,
+    SandboxContext,
+    SubagentRuntime,
+    get_sandbox_context,
+    get_subagent_runtime,
+)
 from tools.bash import close_sessions
 from tools.todos import import_todos
 
@@ -275,14 +282,23 @@ def create_agent(
         else None
     )
 
+    all_tools = [*ALL_TOOLS, *(extra_tools or [])]
+    subagent_runtime = SubagentRuntime(
+        llm=llm,
+        tools=[t for t in all_tools if t.name != "subagent"],
+        catalog=catalog,
+        compaction=replace(compaction) if compaction is not None else None,
+    )
+
     agent = Agent(
         llm=llm,
-        tools=[*ALL_TOOLS, *(extra_tools or [])],
+        tools=all_tools,
         system_prompt="\n\n".join(part for part in prompt_parts if part),
         compaction=compaction,
         dependency_overrides={
             get_sandbox_context: lambda: ctx,
             get_skill_catalog: lambda: catalog,
+            get_subagent_runtime: lambda: subagent_runtime,
         },
     )
     return agent, ctx

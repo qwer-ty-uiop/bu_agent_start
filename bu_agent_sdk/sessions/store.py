@@ -104,7 +104,12 @@ def _from_jsonable(obj: Any) -> Any:
 def _message_to_dict(message: BaseMessage) -> dict[str, Any]:
     """Serialize one message; destroyed tool results keep only their placeholder."""
     if isinstance(message, ToolMessage) and message.destroyed:
-        message = message.model_copy(update={"content": "<removed to save context>"})
+        message = message.model_copy(
+            update={
+                "content": message.placeholder or "<removed to save context>",
+                "placeholder": None,
+            }
+        )
     data = _to_jsonable(message)
     assert isinstance(data, dict)
     return _redact_value(data)

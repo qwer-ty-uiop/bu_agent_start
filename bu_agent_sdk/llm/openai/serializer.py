@@ -266,7 +266,7 @@ class OpenAIMessageSerializer:
             # Tool messages contain the result of a tool call
             # Use placeholder if message was destroyed to save context
             if message.destroyed:
-                content = "<removed to save context>"
+                content = message.placeholder or "<removed to save context>"
             else:
                 content = OpenAIMessageSerializer._serialize_tool_message_content(
                     message.content

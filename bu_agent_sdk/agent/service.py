@@ -58,7 +58,6 @@ import json
 import logging
 import random
 import time
-import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -144,20 +143,6 @@ class _ToolGate:
                     self._condition.notify_all()
 
 
-_TOOL_GATES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _ToolGate]" = (
-    weakref.WeakKeyDictionary()
-)
-
-
-def _get_tool_gate() -> _ToolGate:
-    loop = asyncio.get_running_loop()
-    gate = _TOOL_GATES.get(loop)
-    if gate is None:
-        gate = _ToolGate()
-        _TOOL_GATES[loop] = gate
-    return gate
-
-
 @dataclass
 class Agent:
     """
@@ -193,6 +178,14 @@ class Agent:
     dependency_overrides: dict | None = None
     ephemeral_storage_path: Path | None = None
     """Path to store destroyed ephemeral message content. If None, content is discarded."""
+    ephemeral_max_chars: int = 60_000
+    """Global character budget for live ephemeral tool outputs.
+
+    Per-tool keep counts alone can still leave a large context when a tool
+    returns huge output. When the total exceeds this budget, the oldest
+    ephemeral results are folded into short previews first. Set to 0 to
+    disable the global budget.
+    """
     require_done_tool: bool = False
     """If True, the agent will only finish when the 'done' tool is called, not when LLM returns no tool calls."""
     llm_max_retries: int = 5
@@ -211,6 +204,19 @@ class Agent:
     _tool_map: dict[str, Tool] = field(default_factory=dict, repr=False)
     _compaction_service: CompactionService | None = field(default=None, repr=False)
     _token_cost: TokenCost = field(default_factory=TokenCost, repr=False)
+    _tool_gate: _ToolGate | None = field(default=None, init=False, repr=False)
+
+    def _gate(self) -> _ToolGate:
+        """Return this agent's tool gate.
+
+        Each Agent owns its gate so a nested agent (e.g. a subagent tool) can
+        execute its own tools without deadlocking on the parent's exclusive
+        tool lock, while the parent still serializes its other tools against
+        the subagent call.
+        """
+        if self._tool_gate is None:
+            self._tool_gate = _ToolGate()
+        return self._tool_gate
 
     def __post_init__(self):
         # Validate that all tools are Tool instances
@@ -289,80 +295,136 @@ class Agent:
         self._messages = list(messages)
         self._token_cost.clear_history()
 
-    # 对标记为ephemeral 的 ToolMessage，按 tool 维度，只保留最近N条
+    @staticmethod
+    def _tool_placeholder(message: ToolMessage, reason: str) -> str:
+        """Build a short placeholder that keeps key metadata and a preview."""
+        text = message.text
+        size = len(text)
+        if reason == "duplicate":
+            return (
+                f"<removed duplicate {message.tool_name} result: {size} chars "
+                "identical to a later call>"
+            )
+        preview = " ".join(text.split())[:120]
+        if preview:
+            return (
+                f"<removed {message.tool_name} output ({size} chars) to save "
+                f"context; preview: {preview}>"
+            )
+        return (
+            f"<removed {message.tool_name} output ({size} chars) to save context>"
+        )
+
+    def _destroy_tool_message(self, message: ToolMessage, reason: str) -> None:
+        """Persist optional full output, then fold the message into a preview."""
+        if message.destroyed:
+            return
+
+        # Save to disk if storage path is configured (for logs, debugging,
+        # training data collection, etc.)
+        if self.ephemeral_storage_path is not None:
+            self.ephemeral_storage_path.mkdir(parents=True, exist_ok=True)
+            filename = f"{message.tool_call_id}.json"
+            filepath = self.ephemeral_storage_path / filename
+
+            if isinstance(message.content, str):
+                content_data: object = message.content
+            else:
+                content_data = [part.model_dump() for part in message.content]
+
+            saved_data = {
+                "tool_call_id": message.tool_call_id,
+                "tool_name": message.tool_name,
+                "content": content_data,
+                "is_error": message.is_error,
+            }
+            filepath.write_text(json.dumps(saved_data, indent=2), encoding="utf-8")
+
+        message.placeholder = self._tool_placeholder(message, reason)
+        message.destroyed = True
+
     def _destroy_ephemeral_messages(self) -> None:
-        """Destroy old ephemeral message content, keeping the last N per tool.
+        """Fold old/duplicate tool outputs into short preview placeholders.
 
-        Tools can specify how many outputs to keep via _ephemeral attribute:
-        - _ephemeral = 3 means keep the last 3 outputs of this tool
-        - _ephemeral = True is treated as _ephemeral = 1 (keep last 1)
+        Strategy:
+        1. Deduplicate identical tool results: when the same tool returns the
+           same long content again, the older copy is folded into a marker so
+           the context does not contain the same output twice.
+        2. Keep the last N outputs per ephemeral tool (N from the tool's
+           ``ephemeral`` attribute), folding older ones into previews.
+        3. Enforce a global character budget across live ephemeral outputs,
+           folding the oldest first so a single huge tool cannot crowd out
+           everything else.
 
-        Older outputs beyond the limit have their content:
-        1. Optionally saved to disk if ephemeral_storage_path is set
-        2. Replaced with '<removed to save context>'
-
-        This should be called after each LLM invocation.
+        This should be called before each LLM invocation.
         """
-        # Group ephemeral messages by tool name, preserving order
-        ephemeral_by_tool: dict[str, list[ToolMessage]] = {}
+        # 1. Deduplicate identical long tool results, keeping the newest copy.
+        seen: set[tuple[str, str]] = set()
+        for msg in reversed(self._messages):
+            if not isinstance(msg, ToolMessage) or msg.destroyed:
+                continue
+            if not isinstance(msg.content, str):
+                continue
+            if len(msg.content) < 80:
+                continue
+            key = (msg.tool_name, msg.content)
+            if key in seen:
+                logger.debug(
+                    "Destroying duplicate tool result: %s (%d chars)",
+                    msg.tool_name,
+                    len(msg.content),
+                )
+                self._destroy_tool_message(msg, "duplicate")
+            else:
+                seen.add(key)
 
+        # 2. Per-tool ephemeral window: keep only the last N per tool.
+        ephemeral_by_tool: dict[str, list[ToolMessage]] = {}
         for msg in self._messages:
-            # 过滤条件：必须是toolmessage、必须标记为ephemeral、必须还没被销毁
             if not isinstance(msg, ToolMessage):
                 continue
-            if not msg.ephemeral:
+            if not msg.ephemeral or msg.destroyed:
                 continue
-            # Skip already-destroyed messages
-            if msg.destroyed:
-                continue
+            ephemeral_by_tool.setdefault(msg.tool_name, []).append(msg)
 
-            # 按tool_name分组，每个tool有自己独立的保留窗口
-            if msg.tool_name not in ephemeral_by_tool:
-                ephemeral_by_tool[msg.tool_name] = []
-            ephemeral_by_tool[msg.tool_name].append(msg)
-
-        # For each tool, keep only the last N messages
         for tool_name, messages in ephemeral_by_tool.items():
-            # Get the keep limit from the tool's ephemeral attribute
             tool = self._tool_map.get(tool_name)
-            if tool is None:
-                keep_count = 1
-            else:
-                keep_count = tool.ephemeral if isinstance(tool.ephemeral, int) else 1
-
-            # Destroy messages beyond the keep limit (older ones first)
-            messages_to_destroy = messages[:-keep_count] if keep_count > 0 else messages
-
+            keep_count = (
+                tool.ephemeral
+                if tool is not None and isinstance(tool.ephemeral, int)
+                else 1
+            )
+            messages_to_destroy = (
+                messages[:-keep_count] if keep_count > 0 else messages
+            )
             for msg in messages_to_destroy:
-                # Log which message is being destroyed
                 logger.debug(
-                    f"🗑️  Destroying ephemeral: {msg.tool_name} (keeping last {keep_count})"
+                    "Destroying ephemeral: %s (keeping last %d)",
+                    msg.tool_name,
+                    keep_count,
                 )
+                self._destroy_tool_message(msg, "ephemeral")
 
-                # Save to disk if storage path is configured
-                # 存储用于log、故障排查、训练数据收集等
-                if self.ephemeral_storage_path is not None:
-                    self.ephemeral_storage_path.mkdir(parents=True, exist_ok=True)
-                    filename = f"{msg.tool_call_id}.json"
-                    filepath = self.ephemeral_storage_path / filename
-
-                    # Serialize content
-                    if isinstance(msg.content, str):
-                        content_data = msg.content
-                    else:
-                        # List of content parts - serialize to JSON
-                        content_data = [part.model_dump() for part in msg.content]
-
-                    saved_data = {
-                        "tool_call_id": msg.tool_call_id,
-                        "tool_name": msg.tool_name,
-                        "content": content_data,
-                        "is_error": msg.is_error,
-                    }
-                    filepath.write_text(json.dumps(saved_data, indent=2))
-
-                # Mark as destroyed - serializers will use placeholder instead of content
-                msg.destroyed = True
+        # 3. Global character budget for live ephemeral outputs.
+        if self.ephemeral_max_chars <= 0:
+            return
+        live = [
+            msg
+            for msg in self._messages
+            if isinstance(msg, ToolMessage)
+            and msg.ephemeral
+            and not msg.destroyed
+        ]
+        total_chars = sum(len(msg.text) for msg in live)
+        while total_chars > self.ephemeral_max_chars and len(live) > 1:
+            oldest = live.pop(0)
+            total_chars -= len(oldest.text)
+            logger.debug(
+                "Destroying ephemeral over budget: %s (%d chars)",
+                oldest.tool_name,
+                len(oldest.text),
+            )
+            self._destroy_tool_message(oldest, "budget")
 
     async def _execute_tool_call(self, tool_call: ToolCall) -> ToolMessage:
         """Execute a single tool call and return the result as a ToolMessage."""
@@ -401,7 +463,7 @@ class Agent:
                 # Execute the tool (with dependency overrides if configured).
                 # The gate serializes non-parallel tools against every other
                 # tool so concurrent calls cannot lose file updates.
-                async with _get_tool_gate().access(shared=tool.supports_parallel):
+                async with self._gate().access(shared=tool.supports_parallel):
                     result = await tool.execute(
                         _overrides=self.dependency_overrides, **args
                     )

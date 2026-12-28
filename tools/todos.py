@@ -10,8 +10,39 @@ from tools.sandbox import SandboxContext, get_sandbox_context
 VALID_STATUSES = ("pending", "in_progress", "completed")
 STATUS_MARKS = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
 
-# Session-scoped todo storage
+# Conversation-scoped todo storage
 _todos: dict[str, list[dict]] = {}
+
+
+def _todo_key(ctx: SandboxContext) -> str:
+    """Use the stable conversation id when attached, else the ephemeral session id."""
+    return ctx.conversation_id or ctx.session_id
+
+
+def export_todos(ctx: SandboxContext) -> list[dict]:
+    """Return a copy of the current conversation's todos for persistence."""
+    return [dict(item) for item in _todos.get(_todo_key(ctx), []) if isinstance(item, dict)]
+
+
+def import_todos(ctx: SandboxContext, todos: list[dict]) -> None:
+    """Restore validated todo items for a conversation, replacing any existing list."""
+    validated: list[dict] = []
+    for item in todos:
+        if not isinstance(item, dict):
+            continue
+        try:
+            validated.append(TodoItem.model_validate(item).model_dump())
+        except ValidationError:
+            continue
+    if validated:
+        _todos[_todo_key(ctx)] = validated
+    else:
+        _todos.pop(_todo_key(ctx), None)
+
+
+def clear_todos(ctx: SandboxContext) -> None:
+    """Drop the in-memory todos for a conversation (e.g. before switching)."""
+    _todos.pop(_todo_key(ctx), None)
 
 
 class TodoItem(BaseModel):
@@ -40,7 +71,7 @@ async def todo_read(
     Args:
         ctx: Sandbox context injected by the framework.
     """
-    todos = _todos.get(ctx.session_id, [])
+    todos = _todos.get(_todo_key(ctx), [])
     if not todos:
         return "Todo list is empty"
     lines = [
@@ -87,7 +118,7 @@ async def todo_write(
             "at most one item may be in_progress at a time."
         )
 
-    _todos[ctx.session_id] = validated
+    _todos[_todo_key(ctx)] = validated
     return f"Updated todos: {_summarize(validated)}"
 
 
@@ -102,7 +133,7 @@ async def done(
         message: Short summary of what was accomplished.
         ctx: Sandbox context injected by the framework.
     """
-    todos = _todos.get(ctx.session_id, [])
+    todos = _todos.get(_todo_key(ctx), [])
     completed = [
         t.get("content", "")
         for t in todos

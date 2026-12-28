@@ -27,6 +27,7 @@ from pathlib import Path
 
 from bu_agent_sdk import Agent
 from bu_agent_sdk.llm import ChatOpenAI
+from bu_agent_sdk.llm.messages import SystemMessage
 from bu_agent_sdk.mcp import (
     DEFAULT_CONFIG_FILENAME,
     McpConfig,
@@ -34,6 +35,7 @@ from bu_agent_sdk.mcp import (
     McpManager,
     load_mcp_config,
 )
+from bu_agent_sdk.sessions import SessionStore
 from bu_agent_sdk.skills import (
     SkillCatalog,
     discover_skills,
@@ -45,8 +47,10 @@ from bu_agent_sdk.skills import (
 from bu_agent_sdk.tools import Tool
 from cli.app import ClaudeCodeCLI
 from tools import ALL_TOOLS, SandboxContext, get_sandbox_context
+from tools.todos import import_todos
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+SESSIONS_DIR = PROJECT_ROOT / ".sessions"
 
 MCP_SYSTEM_PROMPT = (
     "## MCP tools\n"
@@ -131,6 +135,10 @@ def parse_args():
             f"(default: {DEFAULT_CONFIG_FILENAME} in the project root; "
             "the MCP_CONFIG env var overrides the default path)"
         ),
+    )
+    parser.add_argument(
+        "--session",
+        help="Restore a saved session by id (use /sessions in the CLI to list ids)",
     )
     return parser.parse_args()
 
@@ -254,11 +262,36 @@ async def main():
             skill_name=args.skill,
             extra_tools=mcp_manager.tools or None,
         )
+
+        store = SessionStore(SESSIONS_DIR)
+        record = None
+        if args.session:
+            record = store.load(args.session)
+            if record is None:
+                raise SystemExit(
+                    f"Session '{args.session}' not found or unreadable. "
+                    "Start without --session and use /sessions to list saved sessions."
+                )
+        else:
+            record = store.create()
+        ctx.conversation_id = record.id
+        # System prompt is regenerated from the current configuration, never stored.
+        history = list(record.messages)
+        if agent.system_prompt:
+            history = [SystemMessage(content=agent.system_prompt), *history]
+        agent.load_history(history)
+        import_todos(ctx, record.todos)
+        for warning in store.warnings:
+            print(f"[sessions] {warning}", file=sys.stderr)
+        store.warnings.clear()
+
         cli = ClaudeCodeCLI(
             agent=agent,
             context=ctx,
             catalog=catalog,
             mcp_summary=mcp_manager.summary() or None,
+            store=store,
+            session=record,
         )
         try:
             await cli.run()

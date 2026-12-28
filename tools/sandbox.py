@@ -18,6 +18,9 @@ class SandboxContext:
     root_dir: Path  # 沙盒的根目录（边界）
     working_dir: Path  # 当前工作目录（在root_dir内）
     session_id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
+    # Stable conversation id used to isolate persisted state (todos, history).
+    # Defaults to session_id when no session is attached.
+    conversation_id: str = ""
 
     @classmethod
     def create(cls, root_dir: Path | str | None = None) -> "SandboxContext":

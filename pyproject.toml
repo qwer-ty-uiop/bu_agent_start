@@ -45,6 +45,9 @@ include = [
     "skills",
     "mcp_servers.example.json",
 ]
+exclude = [
+    ".sessions",
+]
 
 [tool.black]
 line-length = 100

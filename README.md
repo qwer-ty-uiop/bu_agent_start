@@ -39,9 +39,25 @@ LLM_BASE_URL=https://open.bigmodel.cn/api/coding/paas/v4
 python main.py --root-dir ./workspace
 python main.py --skill project-analysis   # 启动时预加载指定 Skill
 python main.py --root-dir ./workspace --mcp-config .\mcp_servers.json  # 指定 MCP 配置文件
+python main.py --session <id>             # 恢复指定的历史会话
 ```
 
 可以输入“在 hello.txt 中写入你好，然后重新读取文件并告诉我内容”，或输入 `/project-analysis 整理项目结构并生成报告`。输入 `exit` 或 `quit` 退出。可用 `--model` 临时指定模型。
+
+## 历史会话保存与加载
+
+每轮对话结束后自动保存为项目根目录 `.sessions/<id>.json`（已加入 `.gitignore`，勿提交个人会话记录），包含会话标识、名称、创建/更新时间、消息历史与待办列表；System Prompt 不落盘，恢复时按当前配置重新生成，消息中的密钥等敏感内容在写入前做脱敏。恢复时按 `tool_call` / `tool_result` 配对校验并剔除未完成的调用块，避免重复执行已完成的操作。
+
+| 命令 / 参数 | 作用 |
+| --- | --- |
+| `/sessions` | 列出已保存会话（id、名称、消息数、更新时间），`*` 标记当前会话 |
+| `/new [name]` | 新建并切换到会话（未给名称时用首条消息自动生成） |
+| `/open <id>` | 恢复指定会话的消息与待办 |
+| `/rename <name>` | 重命名当前会话 |
+| `/delete <id>` | 删除指定会话（不可删除当前会话） |
+| `--session <id>` | 启动时直接恢复指定会话 |
+
+待办列表按会话隔离并随会话一起保存/恢复；切换会话会清空当前内存中的待办并加载目标会话的待办。
 
 **使用范围**　文件工具有基本的路径检查。命令工具以当前用户权限执行，工作目录无法隔离系统访问。工具结果可能发送至模型服务。请在隔离的测试环境中使用，避免接触敏感文件。
 
@@ -234,5 +250,6 @@ python servers/db_mcp_server.py --database-url sqlite:///./data/app.db
 | `bu_agent_sdk/tools/` | 提供工具装饰器和依赖注入 |
 | `bu_agent_sdk/skills/` | 发现 Skill、渲染目录摘要、按需加载正文与资源 |
 | `bu_agent_sdk/mcp/` | 读取 MCP 配置、Streamable HTTP 客户端、工具发现与注册 |
+| `bu_agent_sdk/sessions/` | 会话 JSON 存储、消息序列化/脱敏、工具调用配对校验 |
 | `servers/db_mcp_server.py` | 只读数据库 MCP Server（Streamable HTTP + SQLAlchemy） |
 | `mcp_servers.example.json` | MCP 配置示例（公开服务 + 环境变量认证占位符） |

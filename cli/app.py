@@ -17,6 +17,8 @@ from bu_agent_sdk.agent import (
     ToolCallEvent,
     ToolResultEvent,
 )
+from bu_agent_sdk.llm.messages import SystemMessage
+from bu_agent_sdk.sessions import SessionRecord, SessionStore
 from bu_agent_sdk.skills import SkillCatalog, load_skill
 from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.key_binding import KeyBindings
@@ -24,6 +26,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from tools import SandboxContext
+from tools.todos import export_todos, import_todos
 
 
 # =============================================================================
@@ -101,6 +104,8 @@ class ClaudeCodeCLI:
         context: SandboxContext,
         catalog: SkillCatalog | None = None,
         mcp_summary: str | None = None,
+        store: SessionStore | None = None,
+        session: SessionRecord | None = None,
     ):
         """Initialize CLI with pre-configured agent and context.
 
@@ -109,12 +114,16 @@ class ClaudeCodeCLI:
             context: SandboxContext for the session
             catalog: Discovered skills catalog for explicit /skill-name selection
             mcp_summary: Optional summary of connected MCP servers for the welcome panel
+            store: Optional session store for saving/restoring conversations
+            session: The currently active session record
         """
         self._console = Console()
         self._agent = agent
         self._ctx = context
         self._catalog = catalog or SkillCatalog()
         self._mcp_summary = mcp_summary
+        self._store = store
+        self._session = session
         self._step_number = 0
         self._loading: _LoadingIndicator | None = None
 
@@ -152,6 +161,10 @@ class ClaudeCodeCLI:
         skills = ", ".join(self._catalog.names()) or "(none)"
         self._console.print(f"[dim]Skills:[/] {skills}")
         self._console.print(f"[dim]MCP:[/] {self._mcp_summary or '(none)'}")
+        if self._session is not None:
+            self._console.print(
+                f"[dim]Session:[/] {self._session.id} ({self._session.name})"
+            )
         self._console.print()
 
     def _print_help(self):
@@ -164,6 +177,11 @@ class ClaudeCodeCLI:
   [blue]pwd[/blue]           - Print current working directory
   [blue]ls [path][/blue]     - List files in directory (AI can do this too)
   [blue]/<skill-name> [req][/blue]  - Use a skill directly (e.g. /project-analysis 整理项目)
+  [blue]/sessions[/blue]     - List saved sessions
+  [blue]/new [name][/blue]   - Start a new session
+  [blue]/open <id>[/blue]    - Restore a saved session
+  [blue]/rename <name>[/blue]- Rename the current session
+  [blue]/delete <id>[/blue]  - Delete a saved session
 
 [bold cyan]Available Tools (for AI):[/bold cyan]
 
@@ -183,10 +201,57 @@ class ClaudeCodeCLI:
 """
         self._console.print(Panel(help_text, border_style="dim"))
 
+    def _activate_session(self, record: SessionRecord) -> None:
+        """Load a session's history and todos into the current agent/context."""
+        self._session = record
+        self._ctx.conversation_id = record.id
+        history = list(record.messages)
+        if self._agent.system_prompt:
+            history = [SystemMessage(content=self._agent.system_prompt), *history]
+        self._agent.load_history(history)
+        import_todos(self._ctx, record.todos)
+
+    def _persist_current(self, new_messages: list) -> None:
+        """Append this turn's messages and current todos to the active session."""
+        if self._store is None or self._session is None:
+            return
+        updated = self._store.append(
+            self._session.id,
+            new_messages,
+            todos=export_todos(self._ctx),
+        )
+        if updated is not None:
+            self._session = updated
+        for warning in self._store.warnings:
+            self._console.print(f"[yellow][sessions] {warning}[/yellow]")
+        self._store.warnings.clear()
+
+    def _list_sessions(self) -> None:
+        assert self._store is not None
+        sessions = self._store.list_sessions()
+        for warning in self._store.warnings:
+            self._console.print(f"[yellow][sessions] {warning}[/yellow]")
+        self._store.warnings.clear()
+        if not sessions:
+            self._console.print("No saved sessions.")
+            return
+        current = self._session.id if self._session else None
+        lines = []
+        for s in sessions:
+            mark = " *" if s["id"] == current else "  "
+            lines.append(
+                f"{mark}[blue]{s['id']}[/]  {s['name']}  "
+                f"[dim]({s['message_count']} msgs, {s['updated_at']})[/]"
+            )
+        for line in lines:
+            self._console.print(line)
+        self._console.print("[dim]* = current session[/]")
+
     async def _run_agent(self, user_input: str):
         """Run the agent with user input and display events."""
         self._step_number = 0
         self._console.print()
+        start = len(self._agent.messages)
 
         # Start loading animation
         self._loading = self._start_loading("Thinking")
@@ -255,6 +320,9 @@ class ClaudeCodeCLI:
         self._loading = None
         self._console.print()
 
+        # Persist the messages produced this turn so the session can be resumed.
+        self._persist_current(self._agent.messages[start:])
+
     async def run(self):
         """Run the interactive CLI."""
         from prompt_toolkit import PromptSession
@@ -306,8 +374,79 @@ class ClaudeCodeCLI:
 
             if user_input.startswith("/"):
                 parts = user_input[1:].split(None, 1)
-                skill_name = parts[0] if parts else ""
-                request = parts[1].strip() if len(parts) > 1 else ""
+                command = parts[0].lower()
+                argument = parts[1].strip() if len(parts) > 1 else ""
+
+                if command in ("sessions", "new", "open", "rename", "delete"):
+                    if self._store is None:
+                        self._console.print(
+                            f"[{self.COLOR_ERROR}]Session storage is unavailable.[/]"
+                        )
+                        continue
+                    if command == "sessions":
+                        self._list_sessions()
+                    elif command == "new":
+                        self._persist_current([])
+                        record = self._store.create(argument or None)
+                        self._activate_session(record)
+                        self._console.print(
+                            f"Started new session [blue]{record.id}[/] ({record.name})."
+                        )
+                    elif command == "open":
+                        if not argument:
+                            self._console.print("Usage: /open <id>")
+                            continue
+                        self._persist_current([])
+                        record = self._store.load(argument)
+                        if record is None:
+                            self._console.print(
+                                f"[{self.COLOR_ERROR}]Session '{argument}' not found.[/]"
+                            )
+                            for warning in self._store.warnings:
+                                self._console.print(f"[yellow][sessions] {warning}[/yellow]")
+                            self._store.warnings.clear()
+                            continue
+                        self._activate_session(record)
+                        self._console.print(
+                            f"Restored session [blue]{record.id}[/] ({record.name}, "
+                            f"{len(record.messages)} msgs)."
+                        )
+                    elif command == "rename":
+                        if self._session is None:
+                            continue
+                        if not argument:
+                            self._console.print("Usage: /rename <name>")
+                            continue
+                        updated = self._store.rename(self._session.id, argument[:80])
+                        if updated is not None:
+                            self._session = updated
+                            self._console.print(f"Renamed to '{self._session.name}'.")
+                        else:
+                            self._console.print(
+                                f"[{self.COLOR_ERROR}]Cannot rename the current session.[/]"
+                            )
+                    elif command == "delete":
+                        if not argument:
+                            self._console.print("Usage: /delete <id>")
+                            continue
+                        if self._session and argument == self._session.id:
+                            self._console.print(
+                                "Cannot delete the active session; switch with /new or /open first."
+                            )
+                            continue
+                        if self._store.delete(argument):
+                            self._console.print(f"Deleted session [blue]{argument}[/].")
+                        else:
+                            self._console.print(
+                                f"[{self.COLOR_ERROR}]Session '{argument}' not found.[/]"
+                            )
+                        for warning in self._store.warnings:
+                            self._console.print(f"[yellow][sessions] {warning}[/yellow]")
+                        self._store.warnings.clear()
+                    continue
+
+                skill_name = command
+                request = argument
                 body = load_skill(self._catalog, skill_name)
                 if body.startswith("Unknown skill "):
                     self._console.print(f"[{self.COLOR_ERROR}]{body}[/]")

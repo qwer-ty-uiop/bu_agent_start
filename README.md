@@ -11,10 +11,18 @@ python -m pip install pydantic openai httpx prompt-toolkit rich python-dotenv an
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-可选：安装 `charset-normalizer` 可启用统计编码检测，用于读取非 UTF-8 文本与命令输出；未安装时自动回退到固定候选编码。
+可选依赖（按需安装）：
+
+- 安装 `charset-normalizer` 可启用统计编码检测，用于读取非 UTF-8 文本与命令输出；未安装时自动回退到固定候选编码。
 
 ```powershell
 python -m pip install "charset-normalizer>=3.0.0"
+```
+
+- 运行自带的只读数据库 MCP 服务（`servers/db_mcp_server.py`）需要 SQLAlchemy；仅启动 Agent 主程序时不需要。
+
+```powershell
+python -m pip install "sqlalchemy>=2.0"
 ```
 
 在本地 `.env` 中配置支持工具调用的 OpenAI 兼容服务。请勿分享或提交真实密钥。

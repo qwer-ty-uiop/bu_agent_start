@@ -557,11 +557,14 @@ class StreamableHttpClient:
                 )
             buffer.extend(chunk)
             while True:
-                terminator = -1
-                for index in range(scan_from, len(buffer)):
-                    if buffer[index] in (10, 13):  # LF or CR
-                        terminator = index
-                        break
+                lf = buffer.find(b"\n", scan_from)
+                cr = buffer.find(b"\r", scan_from)
+                if cr == -1:
+                    terminator = lf
+                elif lf == -1:
+                    terminator = cr
+                else:
+                    terminator = min(lf, cr)
                 if terminator == -1:
                     scan_from = len(buffer)
                     break

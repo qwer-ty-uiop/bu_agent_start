@@ -65,7 +65,8 @@ def _translate_segment(segment: str) -> str:
                 stuff = segment[i + 1 : j]
                 if stuff.startswith(("!", "^")):
                     stuff = "^" + stuff[1:]
-                out.append(f"[{stuff.replace('\\', '\\\\')}]")
+                escaped = stuff.replace("\\", "\\\\")
+                out.append(f"[{escaped}]")
                 i = j
         else:
             out.append(re.escape(ch))

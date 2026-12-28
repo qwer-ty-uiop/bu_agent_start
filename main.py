@@ -268,5 +268,10 @@ async def main():
         await mcp_manager.aclose()
 
 
-if __name__ == "__main__":
+def cli_main() -> None:
+    """Synchronous entry point used by the ``bu-agent`` console script."""
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    cli_main()

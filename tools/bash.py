@@ -145,7 +145,10 @@ def _format_snapshot(
     )
 
 
-@tool("Execute a shell command with exit code, separate streams and background sessions")
+@tool(
+    "Execute a shell command with exit code, separate streams and background sessions",
+    ephemeral=3,
+)
 async def bash(
     command: str,
     ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],
@@ -204,7 +207,7 @@ async def bash(
     return _format_snapshot(session, session_id, max_output_chars)
 
 
-@tool("Poll or cancel a background command session started by bash")
+@tool("Poll or cancel a background command session started by bash", ephemeral=3)
 async def bash_poll(
     session_id: str,
     ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],

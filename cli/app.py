@@ -23,10 +23,11 @@ from bu_agent_sdk.skills import SkillCatalog, load_skill
 from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.key_binding import KeyBindings
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 from tools import SandboxContext
-from tools.todos import export_todos, import_todos
+from tools.todos import STATUS_MARKS, export_todos, import_todos
 
 
 # =============================================================================
@@ -182,6 +183,8 @@ class ClaudeCodeCLI:
   [blue]/open <id>[/blue]    - Restore a saved session
   [blue]/rename <name>[/blue]- Rename the current session
   [blue]/delete <id>[/blue]  - Delete a saved session
+  [blue]/usage[/blue]        - Show token usage for this session
+  [blue]/todos[/blue]        - Show todo progress
 
 [bold cyan]Available Tools (for AI):[/bold cyan]
 
@@ -198,6 +201,8 @@ class ClaudeCodeCLI:
 
   - Just type your request naturally, e.g., "List all Python files"
   - The AI will use tools automatically to help you
+  - Press Ctrl+C during a run to interrupt the current task (progress is kept)
+  - Token usage and todo progress are shown after each turn
 """
         self._console.print(Panel(help_text, border_style="dim"))
 
@@ -226,6 +231,37 @@ class ClaudeCodeCLI:
             self._console.print(f"[yellow][sessions] {warning}[/yellow]")
         self._store.warnings.clear()
 
+    def _token_totals(self, entries: list) -> tuple[int, int, int]:
+        """Sum (prompt, completion, total) tokens from usage history entries."""
+        prompt = sum(e.usage.prompt_tokens for e in entries)
+        completion = sum(e.usage.completion_tokens for e in entries)
+        return prompt, completion, prompt + completion
+
+    def _print_usage(self, since: int = 0) -> None:
+        """Display token usage for this turn and cumulatively."""
+        history = self._agent.token_cost.usage_history
+        if not history:
+            return
+        p, c, t = self._token_totals(history[since:])
+        cp, cc, ct = self._token_totals(history)
+        self._console.print(
+            f"[dim]Tokens: +{t} (in {p} / out {c}) | "
+            f"session total {ct} (in {cp} / out {cc})[/]"
+        )
+
+    def _print_todos(self) -> None:
+        """Display the current todo list with progress summary."""
+        todos = export_todos(self._ctx)
+        if not todos:
+            self._console.print("[dim]Todos: (empty)[/]")
+            return
+        done = sum(1 for t in todos if t.get("status") == "completed")
+        lines = [f"[dim]Todos: {done}/{len(todos)} completed[/]"]
+        for i, item in enumerate(todos, 1):
+            mark = STATUS_MARKS.get(item.get("status"), "[?]")
+            lines.append(f"  {i}. {mark} {escape(str(item.get('content', '')))}")
+        self._console.print("\n".join(lines))
+
     def _list_sessions(self) -> None:
         assert self._store is not None
         sessions = self._store.list_sessions()
@@ -252,12 +288,15 @@ class ClaudeCodeCLI:
         self._step_number = 0
         self._console.print()
         start = len(self._agent.messages)
+        usage_start = len(self._agent.token_cost.usage_history)
+        interrupted = False
 
         # Start loading animation
         self._loading = self._start_loading("Thinking")
+        stream = self._agent.query_stream(user_input)
 
         try:
-            async for event in self._agent.query_stream(user_input):
+            async for event in stream:
                 if isinstance(event, ToolCallEvent):
                     self._stop_loading(self._loading)
                     self._loading = None
@@ -310,9 +349,14 @@ class ClaudeCodeCLI:
                     self._console.print()
                     self._console.print()
 
+        except KeyboardInterrupt:
+            interrupted = True
+            await stream.aclose()
+            self._console.print("\n[yellow]Interrupted. Partial progress kept.[/yellow]")
         except Exception as e:
             self._stop_loading(self._loading)
             self._loading = None
+            await stream.aclose()
             self._console.print(f"[{self.COLOR_ERROR}]Error: {e}[/]")
 
         # Ensure loading is stopped
@@ -322,6 +366,10 @@ class ClaudeCodeCLI:
 
         # Persist the messages produced this turn so the session can be resumed.
         self._persist_current(self._agent.messages[start:])
+        self._print_usage(usage_start)
+        self._print_todos()
+        if interrupted:
+            self._console.print("[dim]Press Ctrl+D or type 'exit' to quit.[/dim]")
 
     async def run(self):
         """Run the interactive CLI."""
@@ -376,6 +424,14 @@ class ClaudeCodeCLI:
                 parts = user_input[1:].split(None, 1)
                 command = parts[0].lower()
                 argument = parts[1].strip() if len(parts) > 1 else ""
+
+                if command == "usage":
+                    self._print_usage()
+                    continue
+
+                if command == "todos":
+                    self._print_todos()
+                    continue
 
                 if command in ("sessions", "new", "open", "rename", "delete"):
                     if self._store is None:

@@ -73,7 +73,14 @@ def _make_mcp_tool(
     source_note = f"Provided by MCP server '{server}' (remote tool '{spec.name}')."
     description = f"{base_description}\n\n{source_note}" if base_description else source_note
 
-    wrapper = Tool(func=_invoke, description=description, name=registered_name)
+    # Remote tool results can be large and are re-fetchable; keep only recent
+    # outputs in the LLM context while preserving the assistant's tool calls.
+    wrapper = Tool(
+        func=_invoke,
+        description=description,
+        name=registered_name,
+        ephemeral=3,
+    )
     # Use the server-provided schema verbatim. strict=False keeps optional
     # properties optional (OpenAI strict mode would require every property).
     wrapper._definition = ToolDefinition(

@@ -675,7 +675,17 @@ Keep the summary brief but informative."""
         )
 
         if result.compacted:
-            self._messages = list(new_messages)
+            # Compaction replaces the whole history with a single summary
+            # message; keep the SystemMessage so tool rules, workspace paths,
+            # skills and MCP context survive across compaction.
+            system_messages = [
+                m for m in self._messages if isinstance(m, SystemMessage)
+            ]
+            if not system_messages and self.system_prompt:
+                system_messages = [
+                    SystemMessage(content=self.system_prompt, cache=True)
+                ]
+            self._messages = [*system_messages, *new_messages]
             return True
 
         return False

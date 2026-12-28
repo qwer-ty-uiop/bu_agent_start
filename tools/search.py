@@ -184,7 +184,11 @@ def _glob_search_sync(
     return f"{header}\n{body}"
 
 
-@tool("Find files matching a glob pattern; returns sorted, paginated results", supports_parallel=True)
+@tool(
+    "Find files matching a glob pattern; returns sorted, paginated results",
+    supports_parallel=True,
+    ephemeral=2,
+)
 async def glob_search(
     pattern: str,
     ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],
@@ -458,7 +462,11 @@ def _grep_sync(
     return f"Found {total} result line(s) for '{pattern}' (showing {start + 1}-{end})\n{body}"
 
 
-@tool("Search file contents with regex; reports skipped files and match windows", supports_parallel=True)
+@tool(
+    "Search file contents with regex; reports skipped files and match windows",
+    supports_parallel=True,
+    ephemeral=2,
+)
 async def grep(
     pattern: str,
     ctx: Annotated[SandboxContext, Depends(get_sandbox_context)],

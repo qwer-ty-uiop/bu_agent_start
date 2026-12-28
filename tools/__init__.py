@@ -1,8 +1,8 @@
-"""Tools for Claude Code CLI."""
+"""Tools for BU Agent CLI."""
 
 from tools.bash import bash, bash_poll
 from tools.files import delete, edit, move, read, write
-from tools.sandbox import SandboxContext, get_sandbox_context, SecurityError
+from tools.sandbox import SandboxContext, SecurityError, get_sandbox_context
 from tools.search import glob_search, grep
 from tools.skill import skill_load
 from tools.todos import done, todo_read, todo_write

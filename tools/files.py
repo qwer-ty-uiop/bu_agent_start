@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from bu_agent_sdk.tools import Depends, tool
-
 from tools.common import decode_bytes_smart, replace_text_in_file, truncate
 from tools.sandbox import SandboxContext, get_sandbox_context
 

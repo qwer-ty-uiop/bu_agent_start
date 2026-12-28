@@ -62,6 +62,7 @@ class CompactionService:
     _last_usage: TokenUsage = field(default_factory=TokenUsage, repr=False)
     _context_limit_cache: dict[str, int] = field(default_factory=dict, repr=False)
     _threshold_cache: dict[str, int] = field(default_factory=dict, repr=False)
+    _fallback_warned: set[str] = field(default_factory=set, repr=False)
 
     def update_usage(self, usage: ChatInvokeUsage | None) -> None:
         """Update the tracked token usage from a response.
@@ -72,24 +73,44 @@ class CompactionService:
         self._last_usage = TokenUsage.from_usage(usage)
 
     async def get_model_context_limit(self, model: str) -> int:
-        """Get the context window limit for a model."""
+        """Get the context window limit for a model.
+
+        Resolution order:
+        1. ``CompactionConfig.context_window`` (explicit CLI/env override).
+        2. LiteLLM pricing table (``max_input_tokens`` / ``max_tokens``).
+        3. ``DEFAULT_CONTEXT_WINDOW`` with a one-time visible warning.
+        """
         # Check cache first
         if model in self._context_limit_cache:
             return self._context_limit_cache[model]
 
-        context_limit = DEFAULT_CONTEXT_WINDOW
+        if self.config.context_window is not None:
+            context_limit = self.config.context_window
+        else:
+            context_limit = DEFAULT_CONTEXT_WINDOW
+            found = False
+            if self.token_cost is not None:
+                try:
+                    pricing = await self.token_cost.get_model_pricing(model)
+                    if pricing:
+                        # Use max_input_tokens if available, otherwise max_tokens
+                        if pricing.max_input_tokens:
+                            context_limit = pricing.max_input_tokens
+                            found = True
+                        elif pricing.max_tokens:
+                            context_limit = pricing.max_tokens
+                            found = True
+                except Exception as e:
+                    log.debug(f"Failed to fetch model pricing for {model}: {e}")
 
-        if self.token_cost is not None:
-            try:
-                pricing = await self.token_cost.get_model_pricing(model)
-                if pricing:
-                    # Use max_input_tokens if available, otherwise max_tokens
-                    if pricing.max_input_tokens:
-                        context_limit = pricing.max_input_tokens
-                    elif pricing.max_tokens:
-                        context_limit = pricing.max_tokens
-            except Exception as e:
-                log.debug(f"Failed to fetch model pricing for {model}: {e}")
+            if not found and model not in self._fallback_warned:
+                self._fallback_warned.add(model)
+                log.warning(
+                    "No context window found for model %s; falling back to %d tokens. "
+                    "Set LLM_CONTEXT_WINDOW or --context-window to override.",
+                    model,
+                    DEFAULT_CONTEXT_WINDOW,
+                )
 
         # Cache the result
         self._context_limit_cache[model] = context_limit
@@ -310,3 +331,4 @@ class CompactionService:
         self._last_usage = TokenUsage()
         self._context_limit_cache.clear()
         self._threshold_cache.clear()
+        self._fallback_warned.clear()

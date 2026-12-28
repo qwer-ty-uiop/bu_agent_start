@@ -1,8 +1,14 @@
-"""Sandbox context for secure filesystem access."""
+"""Sandbox path confinement for filesystem tools.
+
+The sandbox is a path-confinement convention for file tools: every path is
+resolved and checked against ``root_dir``. It is not an OS-level security
+boundary (the ``bash`` tool runs with the current user's permissions).
+"""
 
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 
 class SecurityError(Exception):
@@ -21,6 +27,8 @@ class SandboxContext:
     # Stable conversation id used to isolate persisted state (todos, history).
     # Defaults to session_id when no session is attached.
     conversation_id: str = ""
+    # Background bash sessions owned by this context (managed by tools.bash).
+    bash_sessions: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def create(cls, root_dir: Path | str | None = None) -> "SandboxContext":
@@ -35,22 +43,18 @@ class SandboxContext:
         return cls(root_dir=root, working_dir=root, session_id=session_id)
 
     def resolve_path(self, path: str | Path) -> Path:
-        """Resolve and validate a path is within the sandbox."""
+        """Resolve a path and ensure it stays inside the sandbox root."""
         path_obj = Path(path)
         if path_obj.is_absolute():
             resolved = path_obj.resolve()
         else:
             resolved = (self.working_dir / path_obj).resolve()
 
-        # Security check: ensure path is within sandbox
-        resolved_str = str(resolved).lower()
-        root_str = str(self.root_dir.resolve()).lower()
-
-        if not resolved_str.startswith(root_str):
-            raise SecurityError(
-                f"Path escapes sandbox: {path} -> {resolved} (root: {self.root_dir})"
-            )
-        if resolved_str != root_str and not resolved_str[len(root_str) :].startswith(("\\", "/")):
+        # ``Path.is_relative_to`` compares path components (case-insensitively
+        # on Windows), so sibling directories sharing a name prefix such as
+        # ``/tmp/ws2`` are correctly rejected for a root of ``/tmp/ws``.
+        root = self.root_dir.resolve()
+        if not resolved.is_relative_to(root):
             raise SecurityError(
                 f"Path escapes sandbox: {path} -> {resolved} (root: {self.root_dir})"
             )

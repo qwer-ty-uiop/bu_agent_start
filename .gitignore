@@ -11,8 +11,20 @@ __pycache__/
 *.so
 *.egg
 *.egg-info/
+.venv/
+venv/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 .coverage
-.env
-mcp_servers.json
+
+# Local runtime output
+workspace/
+data/
+.workbuddy-ai/
 .sessions/
+
+# Secrets and machine-local config
+.env
+.env.*
+!.env.example

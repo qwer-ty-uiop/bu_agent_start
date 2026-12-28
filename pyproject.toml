@@ -5,13 +5,13 @@ description = "A simplified agent CLI framework for running LLM agents with tool
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "pydantic>=2.0.0",
-    "openai>=1.0.0",
-    "httpx>=0.24.0",
-    "prompt-toolkit>=3.0.0",
-    "rich>=13.0.0",
-    "python-dotenv>=1.0.0",
-    "anyio>=3.0.0",
+    "pydantic>=2.0.0,<3",
+    "openai>=1.0.0,<3",
+    "httpx>=0.24.0,<1",
+    "prompt-toolkit>=3.0.0,<4",
+    "rich>=13.0.0,<15",
+    "python-dotenv>=1.0.0,<2",
+    "anyio>=3.0.0,<5",
 ]
 
 [project.optional-dependencies]
@@ -26,6 +26,9 @@ encoding = [
 ]
 mcp-db = [
     "sqlalchemy>=2.0",
+]
+observability = [
+    "lmnr>=0.4.0",
 ]
 
 [project.scripts]
@@ -43,11 +46,17 @@ include = [
     "tools",
     "servers",
     "skills",
+    "prompts",
     "mcp_servers.example.json",
 ]
 exclude = [
     ".sessions",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.black]
 line-length = 100
@@ -56,4 +65,21 @@ target-version = ["py310"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.ruff.lint]
 select = ["E", "F", "I", "N", "W"]
+ignore = [
+    "E501", # long docstrings/strings; black owns code line wrapping
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Legacy tab-indented SDK modules (left as-is to avoid a noisy reformat)
+"bu_agent_sdk/llm/messages.py" = ["W191", "E101"]
+"bu_agent_sdk/agent/events.py" = ["W191", "E101"]
+"bu_agent_sdk/tools/depends.py" = ["W191", "E101"]
+"bu_agent_sdk/llm/exceptions.py" = ["W191", "E101"]
+"bu_agent_sdk/tokens/mappings.py" = ["W191", "E101"]
+# Existing module layout and public API names
+"bu_agent_sdk/agent/service.py" = ["E402", "N818"]
+"bu_agent_sdk/llm/openai/chat.py" = ["E402"]
+"tools/todos.py" = ["N815"]

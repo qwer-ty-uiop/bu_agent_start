@@ -45,10 +45,12 @@ class TokenCost:
     PRICING_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 
     def __init__(self, include_cost: bool = False):
-        self.include_cost = (
-            include_cost
-            or os.getenv("bu_agent_sdk_CALCULATE_COST", "true").lower() == "true"
-        )
+        # BU_AGENT_CALCULATE_COST is the documented name; keep the legacy
+        # bu_agent_sdk_CALCULATE_COST variable working for existing setups.
+        cost_env = os.getenv("BU_AGENT_CALCULATE_COST")
+        if cost_env is None:
+            cost_env = os.getenv("bu_agent_sdk_CALCULATE_COST", "true")
+        self.include_cost = include_cost or cost_env.lower() == "true"
 
         self.usage_history: list[TokenUsageEntry] = []
         self._pricing_data: dict[str, Any] | None = None

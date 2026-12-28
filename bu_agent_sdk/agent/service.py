@@ -210,7 +210,7 @@ class Agent:
     _messages: list[BaseMessage] = field(default_factory=list, repr=False)
     _tool_map: dict[str, Tool] = field(default_factory=dict, repr=False)
     _compaction_service: CompactionService | None = field(default=None, repr=False)
-    _token_cost: TokenCost = field(default=None, repr=False)  # type: ignore
+    _token_cost: TokenCost = field(default_factory=TokenCost, repr=False)
 
     def __post_init__(self):
         # Validate that all tools are Tool instances
@@ -447,7 +447,8 @@ class Agent:
                     Laminar.set_span_output({"task_complete": True, "message": str(e)})
                 task_complete_exception = e
             except Exception as e:
-                error_msg = f"Error executing tool: {e}"
+                logger.exception("Tool '%s' raised an exception", tool_name)
+                error_msg = f"Error executing tool {tool_name}: {type(e).__name__}: {e}"
                 if Laminar is not None:
                     Laminar.set_span_output({"error": error_msg})
                 return ToolMessage(
@@ -463,47 +464,6 @@ class Agent:
 
         # This should be unreachable - all code paths either return or raise
         raise RuntimeError("Unexpected code path in _execute_tool_call")
-
-    def _extract_screenshot(self, tool_message: ToolMessage) -> str | None:
-        """Extract screenshot base64 from a tool message if present.
-
-        Browser tools may return ContentPartImageParam with screenshots.
-        This method extracts the base64 data from such messages.
-
-        Args:
-                tool_message: The tool message to extract screenshot from.
-
-        Returns:
-                Base64-encoded screenshot string, or None if no screenshot.
-        """
-        content = tool_message.content
-
-        # If content is a string, no screenshot
-        if isinstance(content, str):
-            return None
-
-        # If content is a list of content parts, look for images
-        if isinstance(content, list):
-            for part in content:
-                # Check if it's an image content part
-                if hasattr(part, "type") and part.type == "image_url":
-                    image_url = getattr(part, "image_url", None)
-                    if image_url:
-                        url = getattr(image_url, "url", "") or image_url.get("url", "")
-                        if url.startswith("data:image/png;base64,"):
-                            return url.split(",", 1)[1]
-                        elif url.startswith("data:image/jpeg;base64,"):
-                            return url.split(",", 1)[1]
-                # Handle dict format
-                elif isinstance(part, dict) and part.get("type") == "image_url":
-                    image_url = part.get("image_url", {})
-                    url = image_url.get("url", "")
-                    if url.startswith("data:image/png;base64,"):
-                        return url.split(",", 1)[1]
-                    elif url.startswith("data:image/jpeg;base64,"):
-                        return url.split(",", 1)[1]
-
-        return None
 
     async def _invoke_llm(self) -> ChatInvokeCompletion:
         """Invoke the LLM with current messages and tools.
@@ -978,12 +938,20 @@ Keep the summary brief but informative."""
                     return
 
                 if isinstance(tool_result, BaseException):
-                    result_text = f"Error executing tool: {tool_result}"
+                    logger.exception(
+                        "Tool '%s' raised an exception",
+                        tool_name,
+                        exc_info=tool_result,
+                    )
+                    result_text = (
+                        f"Error executing tool {tool_name}: "
+                        f"{type(tool_result).__name__}: {tool_result}"
+                    )
                     is_error = True
                     screenshot_base64 = None
                 else:
                     self._messages.append(tool_result)
-                    screenshot_base64 = self._extract_screenshot(tool_result)
+                    screenshot_base64 = None
                     result_text = tool_result.text
                     is_error = tool_result.is_error
 

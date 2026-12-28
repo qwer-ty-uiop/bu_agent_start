@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from typing import Annotated
 
 from bu_agent_sdk.tools import Depends, tool
-
 from tools.common import decode_bytes_smart, truncate_middle
 from tools.sandbox import SandboxContext, get_sandbox_context
 
@@ -29,9 +28,6 @@ class _Session:
     stdout_sent: int = 0
     stderr_sent: int = 0
     created_at: float = field(default_factory=time.time)
-
-
-_sessions: dict[str, _Session] = {}
 
 
 def _drain(stream, buffer: bytearray, lock: threading.Lock) -> None:
@@ -83,19 +79,33 @@ def _terminate(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
-def _cleanup_sessions() -> None:
+def _cleanup_sessions(sessions: dict[str, _Session]) -> None:
     now = time.time()
-    for sid in list(_sessions):
-        session = _sessions[sid]
+    for sid in list(sessions):
+        session = sessions[sid]
         if session.proc.poll() is None and now - session.created_at > SESSION_TTL_SECONDS:
             _terminate(session.proc)
         if session.proc.poll() is not None:
             _take_new(session)
-            del _sessions[sid]
-    while len(_sessions) > MAX_SESSIONS:
-        sid = next(iter(_sessions))
-        _terminate(_sessions[sid].proc)
-        del _sessions[sid]
+            del sessions[sid]
+    # Evict finished sessions first, then the oldest running ones.
+    for sid in list(sessions):
+        if len(sessions) <= MAX_SESSIONS:
+            break
+        if sessions[sid].proc.poll() is not None:
+            del sessions[sid]
+    while len(sessions) > MAX_SESSIONS:
+        sid = next(iter(sessions))
+        _terminate(sessions[sid].proc)
+        del sessions[sid]
+
+
+def close_sessions(ctx: SandboxContext) -> None:
+    """Terminate and forget all background bash sessions owned by a context."""
+    sessions = ctx.bash_sessions
+    for session in list(sessions.values()):
+        _terminate(session.proc)
+    sessions.clear()
 
 
 def _format_stream(raw: bytes, max_output_chars: int) -> str:
@@ -172,7 +182,8 @@ async def bash(
     if yield_time <= 0 or yield_time > timeout:
         return "Error: yield_time must be > 0 and <= timeout."
 
-    _cleanup_sessions()
+    sessions = ctx.bash_sessions
+    _cleanup_sessions(sessions)
     try:
         proc = _spawn(command, str(ctx.working_dir))
     except Exception as exc:
@@ -180,7 +191,7 @@ async def bash(
 
     session = _Session(proc=proc)
     session_id = uuid.uuid4().hex[:8]
-    _sessions[session_id] = session
+    sessions[session_id] = session
     for stream, buffer in ((proc.stdout, session.stdout), (proc.stderr, session.stderr)):
         threading.Thread(target=_drain, args=(stream, buffer, session.lock), daemon=True).start()
 
@@ -192,7 +203,7 @@ async def bash(
 
     if proc.poll() is not None:
         result = _format_snapshot(session, None, max_output_chars)
-        del _sessions[session_id]
+        sessions.pop(session_id, None)
         return result
 
     if yield_time >= timeout:
@@ -201,7 +212,7 @@ async def bash(
             f"Exit code: None (timed out after {timeout}s; process terminated)\n"
             + _format_snapshot(session, None, max_output_chars)
         )
-        del _sessions[session_id]
+        sessions.pop(session_id, None)
         return result
 
     return _format_snapshot(session, session_id, max_output_chars)
@@ -229,14 +240,15 @@ async def bash_poll(
     if max_output_chars < 500 or max_output_chars > 50000:
         return "Error: max_output_chars must be between 500 and 50000."
 
-    session = _sessions.get(session_id)
+    sessions = ctx.bash_sessions
+    session = sessions.get(session_id)
     if session is None:
         return f"Unknown or expired session_id: {session_id}"
 
     if cancel:
         await asyncio.to_thread(_terminate, session.proc)
         result = _format_snapshot(session, session_id, max_output_chars, cancelled=True)
-        del _sessions[session_id]
+        sessions.pop(session_id, None)
         return result
 
     try:
@@ -245,5 +257,5 @@ async def bash_poll(
         pass
     result = _format_snapshot(session, session_id, max_output_chars)
     if session.proc.poll() is not None:
-        del _sessions[session_id]
+        sessions.pop(session_id, None)
     return result

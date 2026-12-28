@@ -1,13 +1,18 @@
-"""CLI Application for Claude Code.
+"""CLI Application for BU Agent CLI.
 
-Contains the main ClaudeCodeCLI class and loading indicator.
+Contains the main BuAgentCLI class and loading indicator.
 Pure UI logic - receives pre-configured Agent and context.
 """
 
 import sys
 import threading
 import time
-from pathlib import Path
+
+from prompt_toolkit.formatted_text import HTML
+from prompt_toolkit.key_binding import KeyBindings
+from rich.console import Console
+from rich.markup import escape
+from rich.panel import Panel
 
 from bu_agent_sdk import Agent
 from bu_agent_sdk.agent import (
@@ -20,15 +25,8 @@ from bu_agent_sdk.agent import (
 from bu_agent_sdk.llm.messages import SystemMessage
 from bu_agent_sdk.sessions import SessionRecord, SessionStore
 from bu_agent_sdk.skills import SkillCatalog, load_skill
-from prompt_toolkit.formatted_text import HTML
-from prompt_toolkit.key_binding import KeyBindings
-from rich.console import Console
-from rich.markup import escape
-from rich.panel import Panel
-
 from tools import SandboxContext
 from tools.todos import STATUS_MARKS, export_todos, import_todos
-
 
 # =============================================================================
 # Loading Indicator
@@ -86,8 +84,8 @@ class _LoadingIndicator:
 # =============================================================================
 
 
-class ClaudeCodeCLI:
-    """Interactive CLI for Claude Code assistant.
+class BuAgentCLI:
+    """Interactive CLI for the BU Agent assistant.
 
     Pure UI class - displays agent events and handles user input.
     """
@@ -144,10 +142,10 @@ class ClaudeCodeCLI:
         """Print welcome message."""
         self._console.print(
             Panel(
-                f"[bold cyan]Claude Code CLI[/bold cyan]\n\n"
-                f"Type your message and press Enter to send.\n"
-                f"Press Ctrl+D or type 'exit' to quit.\n"
-                f"Type 'help' for available commands.\n",
+                "[bold cyan]BU Agent CLI[/bold cyan]\n\n"
+                "Type your message and press Enter to send.\n"
+                "Press Ctrl+D or type 'exit' to quit.\n"
+                "Type 'help' for available commands.\n",
                 title="[bold blue]Welcome[/bold blue]",
                 border_style="bright_blue",
             )

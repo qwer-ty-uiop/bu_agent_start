@@ -1,9 +1,9 @@
 """
-Claude Code CLI - An interactive coding assistant with file operations.
+BU Agent CLI - An interactive coding assistant with file operations.
 
 Includes bash, file operations (read/write/edit/delete/move), search (glob/grep),
 skill loading, todo management, and task completion - all with dependency
-injection for secure filesystem access.
+injection for path-confined filesystem access.
 
 Usage:
     py -3.10 main.py
@@ -16,16 +16,25 @@ Environment Variables:
     LLM_MODEL: Model to use (default: GLM-4.7)
     LLM_BASE_URL: LLM API base URL (default: https://open.bigmodel.cn/api/coding/paas/v4)
     API_KEY: API key for OpenAI-compatible APIs
+    LLM_CONTEXT_WINDOW: Override the model context window in tokens
+    LLM_TEMPERATURE: Sampling temperature (default: 0.2)
+    LLM_MAX_TOKENS: Max completion tokens per response (default: 4096)
+    BU_AGENT_CALCULATE_COST: Set to false to disable cost calculation
     MCP_CONFIG: Optional path to MCP servers JSON config (overrides default)
 """
 
 import argparse
 import asyncio
+import logging
 import os
 import sys
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 from bu_agent_sdk import Agent
+from bu_agent_sdk.agent.compaction import CompactionConfig
+from bu_agent_sdk.config import DEFAULT_BASE_URL, DEFAULT_MODEL
 from bu_agent_sdk.llm import ChatOpenAI
 from bu_agent_sdk.llm.messages import SystemMessage
 from bu_agent_sdk.mcp import (
@@ -43,76 +52,51 @@ from bu_agent_sdk.skills import (
     load_skill,
     render_catalog_section,
 )
-
 from bu_agent_sdk.tools import Tool
-from cli.app import ClaudeCodeCLI
+from cli.app import BuAgentCLI
 from tools import ALL_TOOLS, SandboxContext, get_sandbox_context
+from tools.bash import close_sessions
 from tools.todos import import_todos
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-SESSIONS_DIR = PROJECT_ROOT / ".sessions"
+PROMPTS_DIR = PROJECT_ROOT / "prompts"
 
-MCP_SYSTEM_PROMPT = (
-    "## MCP tools\n"
-    "- Tools named `mcp__<server>__<tool>` come from external MCP servers "
-    "connected over Streamable HTTP. Use them like any other tool when the task "
-    "needs that service, and base your next step on their returned content.\n"
-    "- If an MCP tool reports a timeout, connection failure, or tool error, "
-    "explain the problem or fall back to local tools; do not retry in a loop."
-)
+# Load .env explicitly at the application entry point; the SDK does not touch
+# os.environ on import.
+load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
 
-BASE_SYSTEM_PROMPT = (
-    "You are a coding assistant working inside a sandboxed workspace. "
-    "Prefer verifying with tools over guessing.\n\n"
-    "## Tool selection and reading workflow\n"
-    "- Locate first: use glob_search to find files by name pattern and grep to "
-    "find symbols or text. Do not read whole files or list directories blindly. "
-    "Use rg via bash when its speed or flags are needed.\n"
-    "- Read selectively: call read with offset/limit on the relevant line range; "
-    "expand slightly for context when needed.\n"
-    "- Run independent searches in parallel (e.g. glob_search and grep together).\n"
-    "- Truncation is never 'no results': if a tool reports [more: ...], "
-    "[truncated: ...], or skipped files, narrow the pattern/path or page with "
-    "offset before concluding something does not exist.\n"
-    "- Paths are relative to the working directory. Do not assume access to "
-    "files outside the sandbox.\n\n"
-    "## Editing files\n"
-    "- Read the target file or the relevant lines before modifying it.\n"
-    "- For a partial change, prefer edit, or write with mode='replace' and "
-    "old_string. Include enough surrounding context in old_string so it matches "
-    "exactly one place; only use replace_all=True when you intentionally want "
-    "every occurrence changed.\n"
-    "- Use write with the default mode='create' only for new files. Pass "
-    "mode='overwrite' explicitly to replace an entire file, and never overwrite "
-    "a file you have not read.\n"
-    "- Do not re-read a whole file right after a successful edit; check the "
-    "returned diff and line numbers instead. Re-read only the changed lines if "
-    "verification is needed.\n"
-    "- Use delete to remove a single file and move to rename or relocate one; "
-    "both stay inside the sandbox and refuse directories.\n"
-    "- After changing code, run focused checks or tests when available.\n\n"
-    "## Shell commands\n"
-    "- bash returns exit code, STDOUT, and STDERR separately. Always check the "
-    "exit code; a non-zero code means failure even if STDOUT looks plausible.\n"
-    "- Long commands return a running session_id after yield_time; call "
-    "bash_poll with that id to collect new output or cancel=True to stop it.\n"
-    "- Respect max_output_chars and timeout. If output is truncated or the "
-    "command times out, narrow the command instead of retrying blindly.\n"
-    "- Avoid destructive commands (recursive delete, force push, git reset "
-    "--hard) unless the user explicitly asks for them.\n\n"
-    "## Planning and completion\n"
-    "- For multi-step tasks, use todo_write with items containing content, "
-    "status (pending/in_progress/completed), and activeForm. Keep at most one "
-    "item in_progress and move through pending -> in_progress -> completed in order.\n"
-    "- Call todo_read before starting new work to stay aligned with the plan.\n"
-    "- Before calling done, check the todo list: finish remaining items or "
-    "explicitly report what is unfinished."
-)
+
+def _load_prompt(filename: str) -> str:
+    return (PROMPTS_DIR / filename).read_text(encoding="utf-8").strip()
+
+
+MCP_SYSTEM_PROMPT = _load_prompt("mcp_prompt.md")
+BASE_SYSTEM_PROMPT = _load_prompt("system_prompt.md")
+
+
+def _env_float(name: str) -> float | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        raise SystemExit(f"Invalid {name}: {raw!r} is not a number") from None
+
+
+def _env_int(name: str) -> int | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(f"Invalid {name}: {raw!r} is not an integer") from None
 
 
 def parse_args():
     """Parse command line arguments."""
-    parser = argparse.ArgumentParser(description="Claude Code CLI - Interactive coding assistant")
+    parser = argparse.ArgumentParser(description="BU Agent CLI - Interactive coding assistant")
     parser.add_argument(
         "--model",
         "-m",
@@ -139,6 +123,32 @@ def parse_args():
     parser.add_argument(
         "--session",
         help="Restore a saved session by id (use /sessions in the CLI to list ids)",
+    )
+    parser.add_argument(
+        "--sessions-dir",
+        help=(
+            "Directory for saved session files "
+            "(default: <workspace>/.sessions, so sessions follow --root-dir)"
+        ),
+    )
+    parser.add_argument(
+        "--context-window",
+        type=int,
+        help=(
+            "Override the model context window in tokens "
+            "(default: LLM_CONTEXT_WINDOW env var, then model pricing table, "
+            "then 128000)"
+        ),
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        help="Sampling temperature (default: LLM_TEMPERATURE env var or 0.2)",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        help="Max completion tokens per response (default: LLM_MAX_TOKENS env var or 4096)",
     )
     return parser.parse_args()
 
@@ -179,18 +189,48 @@ def skill_roots(root_dir: Path | str | None) -> list[Path]:
     return roots
 
 
-def create_llm(model: str | None = None) -> ChatOpenAI:
-    """Create LLM instance based on environment or model parameter."""
-    model = model or os.getenv("LLM_MODEL", "GLM-4.7")
-    base_url = os.getenv("LLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4")
+def resolve_context_window(value: int | None) -> int | None:
+    """Resolve the context window override from CLI flag or env var."""
+    if value is None:
+        value = _env_int("LLM_CONTEXT_WINDOW")
+    if value is not None and value < 1:
+        raise SystemExit("Context window must be a positive integer.")
+    return value
+
+
+def create_llm(
+    model: str | None = None,
+    *,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+) -> ChatOpenAI:
+    """Create LLM instance based on environment or explicit parameters."""
+    model = model or os.getenv("LLM_MODEL", "").strip() or DEFAULT_MODEL
+    base_url = os.getenv("LLM_BASE_URL", "").strip() or DEFAULT_BASE_URL
     api_key = os.getenv("API_KEY", "").strip()
     if not api_key:
         raise SystemExit("Please set API_KEY in .env or the environment.")
+
+    if temperature is None:
+        temperature = _env_float("LLM_TEMPERATURE")
+    if max_tokens is None:
+        max_tokens = _env_int("LLM_MAX_TOKENS")
+    if temperature is not None and not 0.0 <= temperature <= 2.0:
+        raise SystemExit("temperature must be between 0 and 2.")
+    if max_tokens is not None and max_tokens < 1:
+        raise SystemExit("max-tokens must be a positive integer.")
+
+    kwargs: dict = {}
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    if max_tokens is not None:
+        kwargs["max_completion_tokens"] = max_tokens
 
     return ChatOpenAI(
         model=model,
         api_key=api_key,
         base_url=base_url,
+        **kwargs,
     )
 
 
@@ -201,6 +241,9 @@ def create_agent(
     catalog: SkillCatalog | None = None,
     skill_name: str | None = None,
     extra_tools: list[Tool] | None = None,
+    context_window: int | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
 ) -> tuple[Agent, SandboxContext]:
     """Create configured Agent and SandboxContext.
 
@@ -208,7 +251,7 @@ def create_agent(
         Tuple of (Agent, SandboxContext)
     """
     ctx = SandboxContext.create(root_dir)
-    llm = create_llm(model)
+    llm = create_llm(model, temperature=temperature, max_tokens=max_tokens)
     if catalog is None:
         catalog = discover_skills(skill_roots(root_dir))
 
@@ -225,10 +268,18 @@ def create_agent(
     if extra_tools:
         prompt_parts.append(MCP_SYSTEM_PROMPT)
 
+    resolved_context_window = resolve_context_window(context_window)
+    compaction = (
+        CompactionConfig(context_window=resolved_context_window)
+        if resolved_context_window is not None
+        else None
+    )
+
     agent = Agent(
         llm=llm,
         tools=[*ALL_TOOLS, *(extra_tools or [])],
         system_prompt="\n\n".join(part for part in prompt_parts if part),
+        compaction=compaction,
         dependency_overrides={
             get_sandbox_context: lambda: ctx,
             get_skill_catalog: lambda: catalog,
@@ -240,6 +291,7 @@ def create_agent(
 async def main():
     """Main entry point."""
     args = parse_args()
+    logging.basicConfig(level=logging.WARNING, format="[%(levelname)s] %(message)s")
 
     catalog = discover_skills(skill_roots(args.root_dir))
     for warning in catalog.warnings:
@@ -249,6 +301,7 @@ async def main():
     for warning in mcp_config.warnings:
         print(f"[mcp] {warning}", file=sys.stderr)
     mcp_manager = McpManager(mcp_config.servers)
+    ctx: SandboxContext | None = None
     try:
         if mcp_config.servers:
             await mcp_manager.connect()
@@ -261,9 +314,17 @@ async def main():
             catalog=catalog,
             skill_name=args.skill,
             extra_tools=mcp_manager.tools or None,
+            context_window=args.context_window,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
         )
 
-        store = SessionStore(SESSIONS_DIR)
+        sessions_dir = (
+            Path(args.sessions_dir).expanduser().resolve()
+            if args.sessions_dir
+            else ctx.root_dir / ".sessions"
+        )
+        store = SessionStore(sessions_dir)
         record = None
         if args.session:
             record = store.load(args.session)
@@ -285,7 +346,7 @@ async def main():
             print(f"[sessions] {warning}", file=sys.stderr)
         store.warnings.clear()
 
-        cli = ClaudeCodeCLI(
+        cli = BuAgentCLI(
             agent=agent,
             context=ctx,
             catalog=catalog,
@@ -298,6 +359,8 @@ async def main():
         except KeyboardInterrupt:
             print("\n[yellow]Goodbye![/yellow]")
     finally:
+        if ctx is not None:
+            close_sessions(ctx)
         await mcp_manager.aclose()
 
 

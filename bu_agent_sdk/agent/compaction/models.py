@@ -58,12 +58,15 @@ class CompactionConfig:
                     E.g., 0.80 means compact when context reaches 80% of model's limit.
             model: Optional model to use for generating summaries. If None, uses the agent's model.
             summary_prompt: Custom prompt for summary generation.
+            context_window: Optional explicit context window in tokens. When set it
+                    overrides the pricing-table lookup (and avoids the default fallback).
     """
 
     enabled: bool = True
     threshold_ratio: float = DEFAULT_THRESHOLD_RATIO
     model: str | None = None
     summary_prompt: str = DEFAULT_SUMMARY_PROMPT
+    context_window: int | None = None
 
 
 @dataclass

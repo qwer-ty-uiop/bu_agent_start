@@ -1,5 +1,5 @@
-"""CLI module for Claude Code - Pure UI layer."""
+"""CLI module for BU Agent CLI - Pure UI layer."""
 
-from cli.app import ClaudeCodeCLI
+from cli.app import BuAgentCLI
 
-__all__ = ["ClaudeCodeCLI"]
+__all__ = ["BuAgentCLI"]

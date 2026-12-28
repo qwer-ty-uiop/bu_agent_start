@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Annotated
 
 from bu_agent_sdk.tools import Depends, tool
-
 from tools.common import read_text_safe, truncate
 from tools.sandbox import SandboxContext, get_sandbox_context
 

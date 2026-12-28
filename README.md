@@ -11,6 +11,12 @@ python -m pip install pydantic openai httpx prompt-toolkit rich python-dotenv an
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
+也可以改为可编辑安装，一次装好核心依赖并启用 `bu-agent` 命令（见「开发与测试」）：
+
+```powershell
+python -m pip install -e .
+```
+
 可选依赖（按需安装）：
 
 - 安装 `charset-normalizer` 可启用统计编码检测，用于读取非 UTF-8 文本与命令输出；未安装时自动回退到固定候选编码。
@@ -40,13 +46,27 @@ python main.py --root-dir ./workspace
 python main.py --skill project-analysis   # 启动时预加载指定 Skill
 python main.py --root-dir ./workspace --mcp-config .\mcp_servers.json  # 指定 MCP 配置文件
 python main.py --session <id>             # 恢复指定的历史会话
+python main.py --sessions-dir ./my-sessions  # 指定会话保存目录（默认跟随工作区）
+python main.py --context-window 200000    # 覆盖模型上下文窗口（默认查价格表后回退 128000）
+python main.py --temperature 0.2 --max-tokens 4096  # 覆盖采样参数
 ```
 
 可以输入“在 hello.txt 中写入你好，然后重新读取文件并告诉我内容”，或输入 `/project-analysis 整理项目结构并生成报告`。输入 `exit` 或 `quit` 退出。可用 `--model` 临时指定模型。
 
+常用环境变量：
+
+| 变量 | 作用 |
+| --- | --- |
+| `API_KEY` | OpenAI 兼容服务的密钥（必填） |
+| `LLM_MODEL` / `LLM_BASE_URL` | 模型名与接口地址，默认 `GLM-4.7` 与 `https://open.bigmodel.cn/api/coding/paas/v4` |
+| `LLM_CONTEXT_WINDOW` | 显式指定上下文窗口（token）；未设置时查询价格表，查不到则回退 128000 并打印一次告警 |
+| `LLM_TEMPERATURE` / `LLM_MAX_TOKENS` | 采样温度（默认 0.2）与单次最大输出 token（默认 4096） |
+| `BU_AGENT_CALCULATE_COST` | 设为 `false` 关闭费用估算（兼容旧变量 `bu_agent_sdk_CALCULATE_COST`） |
+| `MCP_CONFIG` | MCP 配置文件路径，覆盖默认的 `mcp_servers.json` |
+
 ## 历史会话保存与加载
 
-每轮对话结束后自动保存为项目根目录 `.sessions/<id>.json`（已加入 `.gitignore`，勿提交个人会话记录），包含会话标识、名称、创建/更新时间、消息历史与待办列表；System Prompt 不落盘，恢复时按当前配置重新生成，消息中的密钥等敏感内容在写入前做脱敏。恢复时按 `tool_call` / `tool_result` 配对校验并剔除未完成的调用块，避免重复执行已完成的操作。
+每轮对话结束后自动保存为工作区 `.sessions/<id>.json`（默认跟随 `--root-dir`，可用 `--sessions-dir` 覆盖；已加入 `.gitignore`，勿提交个人会话记录），包含会话标识、名称、创建/更新时间、消息历史与待办列表；System Prompt 不落盘，恢复时按当前配置重新生成，消息中的密钥等敏感内容在写入前做脱敏。恢复时按 `tool_call` / `tool_result` 配对校验并剔除未完成的调用块，避免重复执行已完成的操作。
 
 | 命令 / 参数 | 作用 |
 | --- | --- |
@@ -58,12 +78,13 @@ python main.py --session <id>             # 恢复指定的历史会话
 | `/usage` | 显示当前会话累计 Token 用量 |
 | `/todos` | 显示待办进度 |
 | `--session <id>` | 启动时直接恢复指定会话 |
+| `--sessions-dir <path>` | 指定会话保存目录（默认 `<工作区>/.sessions`） |
 
 待办列表按会话隔离并随会话一起保存/恢复；切换会话会清空当前内存中的待办并加载目标会话的待办。
 
 **交互反馈**　每轮结束后显示本轮与累计 Token 用量、待办进度；运行中按 `Ctrl+C` 可中断当前任务（已完成的部分会保留并写入会话，便于继续），按 `Ctrl+D` 或输入 `exit` 退出。
 
-**使用范围**　文件工具有基本的路径检查。命令工具以当前用户权限执行，工作目录无法隔离系统访问。工具结果可能发送至模型服务。请在隔离的测试环境中使用，避免接触敏感文件。
+**使用范围**　文件工具（`read`/`write`/`edit`/`delete`/`move`/`glob_search`/`grep`）只做路径范围检查，把操作限制在工作区目录内；这不是操作系统级安全边界。命令工具 `bash` 以当前用户权限执行任意命令，不受该路径检查约束。工具结果可能发送至模型服务。请在隔离的测试环境中使用，避免接触敏感文件。
 
 ## 一轮对话如何运行
 
@@ -72,7 +93,7 @@ python main.py --session <id>             # 恢复指定的历史会话
 ## 上下文管理
 
 - **工具结果保留**：`glob_search`、`grep`、`bash`、`bash_poll` 以及 MCP 工具的结果标记为 `ephemeral`，上下文中只保留每个工具最近若干条输出，更早的结果折叠为 `<removed to save context>`，减少重复内容；`read` 等作为编辑依据的工具结果始终完整保留。
-- **长对话压缩**：当 token 用量达到模型上下文窗口的 80% 时自动压缩历史，生成结构化摘要（含任务目标、已完成工作、关键决策、下一步与需保留的上下文）；压缩后保留 System Prompt 以维持工作目录、工具规范与 Skill/MCP 上下文。
+- **长对话压缩**：当 token 用量达到模型上下文窗口的 80% 时自动压缩历史，生成结构化摘要（含任务目标、已完成工作、关键决策、下一步与需保留的上下文）；压缩后保留 System Prompt 以维持工作目录、工具规范与 Skill/MCP 上下文。上下文窗口优先取 `--context-window` / `LLM_CONTEXT_WINDOW`，其次查询模型价格表（`max_input_tokens` 或 `max_tokens`），都取不到时回退 128000 并打印一次告警。
 
 ## 内置工具
 
@@ -142,7 +163,7 @@ metadata:
 
 ### 配置
 
-默认读取项目根目录的 `mcp_servers.json`（已加入 `.gitignore`）；可通过 `--mcp-config <路径>` 或环境变量 `MCP_CONFIG` 指定其他路径。示例见 `mcp_servers.example.json`：
+默认读取项目根目录的 `mcp_servers.json`（已提交到仓库，内置指向本地只读数据库服务的配置；如需接入其他服务可参考 `mcp_servers.example.json`，**不要写入真实密钥**，认证头用 `${ENV_VAR}` 占位）；可通过 `--mcp-config <路径>` 或环境变量 `MCP_CONFIG` 指定其他路径。示例：
 
 ```json
 {
@@ -184,10 +205,13 @@ metadata:
 
 ### 启动与验证
 
+仓库自带的 `mcp_servers.json` 已指向本地数据库服务（`http://127.0.0.1:8765/mcp`）。先按下一节启动数据库服务，再另开终端运行 Agent：
+
 ```powershell
-Copy-Item mcp_servers.example.json mcp_servers.json
 python main.py --root-dir ./workspace
 ```
+
+如果想试用示例中的公开 MCP 服务，可复制 `mcp_servers.example.json` 为 `mcp_servers.json` 或通过 `--mcp-config` 指定示例文件。
 
 启动时客户端会并发连接配置中的服务并拉取工具列表。欢迎面板会显示类似 `MCP: microsoft-learn (3 tools), deepwiki (3 tools), context7 (2 tools)` 的摘要，模型即可调用 `mcp__microsoft-learn__microsoft_docs_search`、`mcp__deepwiki__ask_wiki_question`、`mcp__context7__query-docs` 等工具。例如输入：
 
@@ -212,11 +236,26 @@ python -m pip install "sqlalchemy>=2.0"
 #   PostgreSQL: python -m pip install "psycopg[binary]"   -> postgresql+psycopg://user:pass@host:5432/dbname
 #   MySQL:      python -m pip install pymysql             -> mysql+pymysql://user:pass@host:3306/dbname
 
+# 可选：创建一个带示例表的 SQLite 数据库用于测试
+New-Item -ItemType Directory -Force .\data | Out-Null
+@'
+import sqlite3
+c = sqlite3.connect("data/app.db")
+c.executescript(
+    "CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT);"
+    "CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user_id INTEGER, amount REAL);"
+    "INSERT INTO users(name) VALUES ('Alice'), ('Bob');"
+    "INSERT INTO orders(user_id, amount) VALUES (1, 99.5), (1, 20.0), (2, 15.0);"
+)
+c.commit()
+c.close()
+'@ | python -
+
 # 启动服务（也可用环境变量 DATABASE_URL）；默认监听 http://127.0.0.1:8765/mcp
 python servers/db_mcp_server.py --database-url sqlite:///./data/app.db
 ```
 
-在 `mcp_servers.json` 中加入该服务后正常启动 Agent：
+在 `mcp_servers.json` 中加入该服务后正常启动 Agent（完整的本地测试流程见 [`docs/mcp-db-test-guide.md`](docs/mcp-db-test-guide.md)）：
 
 ```json
 {
@@ -245,11 +284,39 @@ python servers/db_mcp_server.py --database-url sqlite:///./data/app.db
 - **资源释放**：程序退出时对带 `Mcp-Session-Id` 的会话发送 `DELETE` 终止（best effort），并关闭 HTTP 客户端；在 `main.py` 的 `finally` 中执行。
 - **协议范围**：覆盖工具调用所需的 Streamable HTTP 子集（POST JSON-RPC、JSON 或 SSE 响应、会话与协议版本请求头、`tools/list`、`tools/call`、`DELETE`）。暂不包含 GET 服务端主动流、客户端主动 `ping` 探活、sampling/elicitation、resources/prompts 以及 `tools/list_changed` 动态刷新。
 
+## 开发与测试
+
+可编辑安装核心依赖与开发工具，并启用 `bu-agent` 命令：
+
+```powershell
+python -m pip install -e ".[dev]"
+```
+
+运行单元测试与静态检查（测试覆盖会话配对校验/脱敏、沙盒路径检查、只读 SQL 校验、上下文压缩阈值与告警、bash 后台会话等）：
+
+```powershell
+pytest
+ruff check .
+```
+
+按需安装可选依赖：
+
+```powershell
+python -m pip install -e ".[encoding,mcp-db]"   # 编码检测 + 数据库 MCP 服务
+python -m pip install -e ".[observability]"      # Laminar (lmnr) 追踪；未安装时追踪装饰器为空操作
+```
+
+- 默认模型与接口地址集中定义在 `bu_agent_sdk/config.py`，System Prompt 与 MCP 提示词位于 `prompts/`，便于修改而无需改动代码。
+- `LLM_CONTEXT_WINDOW` 未设置且模型不在价格表时，压缩服务会回退 128000 并打印一次告警；建议为自定义模型显式配置该值。
+
 ## 源码导读
 
 | 路径 | 职责 |
 | --- | --- |
 | `main.py` | 解析启动参数，创建模型、工作区和 Agent |
+| `prompts/` | System Prompt 与 MCP 提示词 |
+| `bu_agent_sdk/config.py` | 默认模型名与接口地址 |
+| `tests/` | pytest 单元测试 |
 | `cli/app.py` | 接收终端输入，展示执行事件 |
 | `tools/__init__.py` | 汇总注册工具 |
 | `tools/sandbox.py` | 管理工作目录和路径检查 |

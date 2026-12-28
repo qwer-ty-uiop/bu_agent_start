@@ -110,7 +110,6 @@ def _create_async_gen_observe_decorator(
     **kwargs: Any,
 ) -> Callable[[F], F]:
     """Create a decorator for async generators that wraps them in a Laminar span."""
-    from contextlib import asynccontextmanager
 
     def decorator(func: F) -> F:
         @wraps(func)

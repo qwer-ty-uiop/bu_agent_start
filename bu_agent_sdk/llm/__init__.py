@@ -7,11 +7,6 @@ with first-class support for tool calling.
 
 from typing import TYPE_CHECKING
 
-# Auto-load .env file for API keys
-from dotenv import load_dotenv
-
-load_dotenv()
-
 # Core types - always imported
 from bu_agent_sdk.llm.base import BaseChatModel, ToolChoice, ToolDefinition
 from bu_agent_sdk.llm.messages import (
@@ -39,10 +34,10 @@ from bu_agent_sdk.llm.messages import (
 from bu_agent_sdk.llm.messages import (
     ContentPartThinkingParam as ContentThinking,
 )
-from bu_agent_sdk.llm.views import ChatInvokeCompletion, ChatInvokeUsage
 
 # Chat models - direct import
 from bu_agent_sdk.llm.openai.chat import ChatOpenAI
+from bu_agent_sdk.llm.views import ChatInvokeCompletion, ChatInvokeUsage
 
 # Type stubs for lazy imports
 if TYPE_CHECKING:

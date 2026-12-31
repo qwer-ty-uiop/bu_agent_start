@@ -176,8 +176,10 @@ class TranscriptView:
 
     def add_user(self, text: str) -> int:
         self.blocks.append(OutputBlock(kind="user", body=text))
-        # A new turn resumes auto-selecting the newest collapsible block.
-        self.auto_select = True
+        # A new turn drops any selected block, but it must not re-enable
+        # auto-selection: if the user scrolled up right after pressing Enter,
+        # streaming blocks must not steal the selection back. The TUI enables
+        # auto-selection on submit instead.
         self.selected = None
         self.selected_part = "block"
         self._changed()
@@ -940,11 +942,20 @@ class TranscriptUI:
         base = max_top if self.follow_tail else self.scroll_top
         new_top = max(0, min(max_top, base + delta))
         self.scroll_top = new_top
-        self.follow_tail = new_top >= max_top
+        if delta < 0:
+            # An explicit scroll up always stops following, even when the
+            # transcript fits the viewport or is already at the top. Otherwise
+            # output arriving after pressing Enter would snap the view back to
+            # the bottom and auto-select new blocks, so the wheel would look
+            # like it switches the selection instead of scrolling.
+            self.follow_tail = False
+            self.transcript.auto_select = False
+        else:
+            self.follow_tail = new_top >= max_top
+            if not self.follow_tail:
+                self.transcript.auto_select = False
         # An explicit scroll cancels any pending snap-to-selection.
         self._reveal_selected = False
-        if not self.follow_tail:
-            self.transcript.auto_select = False
         self.invalidate()
 
     def scroll_page(self, direction: int) -> None:

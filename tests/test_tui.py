@@ -216,10 +216,16 @@ def test_auto_select_does_not_steal_manual_selection():
     view.add_thinking("two")
     assert view.selected == first
 
-    # A new user turn resumes auto-selection of the newest block.
+    # A new user turn drops the selected block, but does not re-enable
+    # auto-selection on its own (the TUI enables it on submit). This keeps a
+    # user's explicit scroll-up choice intact when output streams in.
     view.add_user("hello")
     assert view.selected is None
     newest = view.add_tool_call("c1", 1, "bash", "{}")
+    assert view.selected is None
+
+    view.auto_select = True
+    newest = view.add_tool_call("c2", 2, "bash", "{}")
     assert view.selected == newest
 
 
@@ -717,6 +723,84 @@ def test_windows_mouse_wheel_scrolls_without_changing_selection_or_focus():
                     assert ui.input_buffer.text == ""
                     ui.scroll_to_bottom()
                     await asyncio.sleep(0.1)
+
+                pipe_input.send_text("\x04")
+                await asyncio.wait_for(task, timeout=1)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_wheel_up_after_submit_stops_follow_before_output_overflows():
+    """Pressing Enter then wheeling up must keep the view and selection stable.
+
+    Right after submitting, the transcript often fits the viewport, so the
+    wheel-up used to be a no-op that left follow_tail/auto_select enabled. When
+    the new turn's blocks arrived they snapped the view to the bottom and kept
+    auto-selecting the newest block, which looked like the wheel was switching
+    the selected fold block.
+    """
+
+    async def scenario() -> None:
+        view = TranscriptView()
+        view.add_system("welcome")
+        with create_pipe_input() as pipe_input, create_app_session(
+            input=pipe_input, output=DummyOutput()
+        ):
+            ui = TranscriptUI(view, on_submit=lambda _text: True)
+            task = asyncio.create_task(ui.run_async())
+            try:
+                await asyncio.sleep(0.1)
+                ui._render_viewport()
+                # The content fits on screen at submit time.
+                assert ui._total_lines <= ui._viewport_height
+                assert ui.follow_tail is False
+
+                pipe_input.send_text("hi")
+                await asyncio.sleep(0.05)
+                pipe_input.send_text("\r")
+                await asyncio.sleep(0.1)
+                assert ui.input_buffer.text == ""
+                assert ui.follow_tail is True
+                assert view.auto_select is True
+
+                # Wheel up while there is nothing to scroll yet must still stop
+                # following new output and auto-selection.
+                _send_windows_mouse(pipe_input, "NONE;SCROLL_UP;1;1")
+                await asyncio.sleep(0.1)
+                assert ui.follow_tail is False
+                assert view.auto_select is False
+                assert view.selected is None
+
+                # The turn's blocks stream in and overflow the viewport.
+                view.add_user("hi")
+                for i in range(30):
+                    view.add_tool_call(f"c{i}", i + 1, "bash", "{}")
+                    view.set_tool_result(f"c{i}", "out\n" * 3, False)
+                await asyncio.sleep(0.15)
+                assert ui._total_lines > ui._viewport_height
+                assert ui.follow_tail is False
+                assert ui.scroll_top == 0
+                assert view.selected is None
+
+                # More wheel ups keep scrolling without changing selection/focus.
+                _send_windows_mouse(pipe_input, "NONE;SCROLL_UP;1;1")
+                await asyncio.sleep(0.1)
+                assert view.selected is None
+                assert ui.app.layout.current_buffer is ui.input_buffer
+
+                # Scrolling back to the bottom resumes following, without
+                # re-enabling auto-selection.
+                ui.scroll_to_bottom()
+                await asyncio.sleep(0.1)
+                assert ui.follow_tail is True
+                assert view.auto_select is False
+                view.add_tool_call("c-last", 99, "bash", "{}")
+                await asyncio.sleep(0.1)
+                assert view.selected is None
 
                 pipe_input.send_text("\x04")
                 await asyncio.wait_for(task, timeout=1)

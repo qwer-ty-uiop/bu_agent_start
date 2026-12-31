@@ -358,7 +358,8 @@ class BuAgentCLI:
   - Just type your request naturally, e.g., "List all Python files"
   - The AI will use tools automatically to help you
   - Tool calls and model thinking are collapsed by default
-  - Use Up/Down to move the cursor between blocks, fold targets and the input box
+  - Use Shift+Up/Down to move the focus between blocks, fold targets and the input box
+  - Use Up/Down in the input box to browse submitted input history
   - With a block selected, press Enter (or click) to expand/collapse it;
     expanding a tool call shows its arguments while the result stays collapsed
     until you expand the result too (Enter/click again)
@@ -405,7 +406,8 @@ Tips:
   - Just type your request naturally, e.g., "List all Python files"
   - The AI will use tools automatically to help you
   - Tool calls and model thinking are collapsed by default
-  - Use Up/Down to move the cursor between blocks, fold targets and the input box
+  - Use Shift+Up/Down to move the focus between blocks, fold targets and the input box
+  - Use Up/Down in the input box to browse submitted input history
   - With a block selected, press Enter (or click) to expand/collapse it;
     expanding a tool call shows its arguments while the result stays collapsed
     until you expand the result too (Enter/click again)

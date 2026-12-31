@@ -1065,6 +1065,84 @@ def test_up_down_cycle_includes_input_box():
         assert view.selected == first
 
 
+def test_shift_up_down_moves_focus_and_plain_up_down_navigate_history():
+    async def scenario() -> None:
+        view = TranscriptView()
+        first = view.add_thinking("one")
+        second = view.add_thinking("two")
+        with create_pipe_input() as pipe_input, create_app_session(
+            input=pipe_input, output=DummyOutput()
+        ):
+            ui = TranscriptUI(view, on_submit=lambda _text: True)
+            task = asyncio.create_task(ui.run_async())
+            try:
+                await asyncio.sleep(0.1)
+                # Plain Up/Down never moves the selection focus.
+                pipe_input.send_text("\x1b[A\x1b[B")
+                await asyncio.sleep(0.1)
+                assert view.selected == second
+
+                # Shift+Up/Down cycle fold targets and the input box.
+                pipe_input.send_text("\x1b[1;2B")
+                await asyncio.sleep(0.1)
+                assert view.selected is None  # input box
+                pipe_input.send_text("\x1b[1;2A")
+                await asyncio.sleep(0.1)
+                assert view.selected == second
+                pipe_input.send_text("\x1b[1;2A")
+                await asyncio.sleep(0.1)
+                assert view.selected == first
+
+                # Submitted entries are recorded in the input history.
+                for text in ("first", "second"):
+                    pipe_input.send_text(text)
+                    await asyncio.sleep(0.05)
+                    pipe_input.send_text("\r")
+                    await asyncio.sleep(0.05)
+                assert ui.input_buffer.text == ""
+
+                # Selecting a block and pressing Up recalls the last input and
+                # returns focus to the input box.
+                pipe_input.send_text("\x1b[1;2A")
+                await asyncio.sleep(0.05)
+                assert view.selected is not None
+                pipe_input.send_text("\x1b[A")
+                await asyncio.sleep(0.05)
+                assert view.selected is None
+                assert ui.input_buffer.text == "second"
+
+                pipe_input.send_text("\x1b[A")
+                await asyncio.sleep(0.05)
+                assert ui.input_buffer.text == "first"
+                pipe_input.send_text("\x1b[B")
+                await asyncio.sleep(0.05)
+                assert ui.input_buffer.text == "second"
+                pipe_input.send_text("\x1b[B")
+                await asyncio.sleep(0.05)
+                assert ui.input_buffer.text == ""
+
+                # A typed draft is preserved when browsing back and forth.
+                pipe_input.send_text("draft")
+                await asyncio.sleep(0.05)
+                pipe_input.send_text("\x1b[A")
+                await asyncio.sleep(0.05)
+                assert ui.input_buffer.text == "second"
+                pipe_input.send_text("\x1b[B")
+                await asyncio.sleep(0.05)
+                assert ui.input_buffer.text == "draft"
+
+                ui.input_buffer.reset()
+                await asyncio.sleep(0.05)
+                pipe_input.send_text("\x04")
+                await asyncio.wait_for(task, timeout=1)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def test_typing_moves_selection_back_to_input_box():
     view = TranscriptView()
     index = view.add_thinking("x")

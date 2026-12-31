@@ -3,9 +3,10 @@
 Thinking blocks and tool calls are collapsed by default. Expanding a tool call
 reveals only its run details (arguments); the tool result stays collapsed and
 is expanded with a second toggle. Users can toggle by clicking with the mouse
-or by selecting a target (Up/Down) and pressing Enter while the input line is
-empty. The transcript scrolls with the mouse wheel, PageUp/PageDown, Home/End
-(when the input is empty) and Ctrl+Home / Ctrl+End.
+or by selecting a target (Shift+Up/Down) and pressing Enter while the input
+line is empty. Plain Up/Down navigate the submitted input history. The
+transcript scrolls with the mouse wheel, PageUp/PageDown, Home/End (when the
+input is empty) and Ctrl+Home / Ctrl+End.
 """
 
 from __future__ import annotations
@@ -50,19 +51,14 @@ STYLE = Style.from_dict(
     }
 )
 
-HINT_TEXT = (
-    "Up/Down: select block or input  |  PgUp/PgDn or wheel: scroll  |  "
-    "Ctrl+C: interrupt  |  Ctrl+D: exit"
-)
-
 INPUT_HINT_TEXT = (
-    "Enter: send message  |  Up/Down: select block  |  "
+    "Enter: send  |  Up/Down: history  |  Shift+Up/Down: select block  |  "
     "PgUp/PgDn or wheel: scroll  |  Ctrl+C: interrupt  |  Ctrl+D: exit"
 )
 
 BLOCK_HINT_TEXT = (
-    "Enter/click: expand or collapse details/result  |  Up/Down: move cursor  |  "
-    "PgUp/PgDn or wheel: scroll  |  Ctrl+C: interrupt  |  Ctrl+D: exit"
+    "Enter/click: expand or collapse  |  Shift+Up/Down: move cursor  |  "
+    "Up/Down: history  |  PgUp/PgDn or wheel: scroll  |  Ctrl+C: interrupt  |  Ctrl+D: exit"
 )
 
 SCROLL_STEP = 3
@@ -760,6 +756,7 @@ class TranscriptUI:
                 self.input_buffer.cursor_position = len(text)
                 self.invalidate()
                 return
+            self.input_buffer.append_to_history()
             self.input_buffer.reset()
             # Reset the buffer fires input events; restore auto-selection so the
             # cursor can follow the blocks produced by the new turn.
@@ -769,13 +766,23 @@ class TranscriptUI:
             self._reveal_selected = False
             self.scroll_top = max(0, self._total_lines - self._viewport_height)
 
-        @kb.add("up", eager=True)
+        # Shift+Up/Down move the selection focus across blocks, fold targets and
+        # the input box; plain Up/Down navigate the submitted input history.
+        @kb.add("s-up", eager=True)
         def _select_prev(event) -> None:
             self._move_selection(-1)
 
-        @kb.add("down", eager=True)
+        @kb.add("s-down", eager=True)
         def _select_next(event) -> None:
             self._move_selection(1)
+
+        @kb.add("up", eager=True)
+        def _history_prev(event) -> None:
+            self.input_buffer.history_backward()
+
+        @kb.add("down", eager=True)
+        def _history_next(event) -> None:
+            self.input_buffer.history_forward()
 
         # Handle Windows console mouse events ourselves instead of relying on
         # prompt_toolkit's default binding, which only works for specific

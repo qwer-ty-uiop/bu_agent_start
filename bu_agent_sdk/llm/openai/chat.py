@@ -1,5 +1,7 @@
+import asyncio
 import logging
 import os
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -104,6 +106,13 @@ class ChatOpenAI(BaseChatModel):
         ]
     )
 
+    # Cached AsyncOpenAI client (rebuilt only when the event loop changes).
+    _client: Any = field(default=None, init=False, repr=False, compare=False)
+    _client_loop: Any = field(default=None, init=False, repr=False, compare=False)
+    _client_lock: Any = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+
     # Static
     @property
     def provider(self) -> str:
@@ -136,13 +145,36 @@ class ChatOpenAI(BaseChatModel):
 
     def get_client(self) -> AsyncOpenAI:
         """
-        Returns an AsyncOpenAI client.
+        Returns a reusable AsyncOpenAI client.
+
+        Building an AsyncOpenAI client creates a fresh httpx.AsyncClient
+        (TLS context, proxy transport), which takes 1-2 seconds on Windows.
+        Reuse the client across calls so each turn does not pay that cost.
+        The client is bound to the event loop that first used it; recreate it
+        when the running loop changes (e.g. separate ``asyncio.run`` calls).
 
         Returns:
                 AsyncOpenAI: An instance of the AsyncOpenAI client.
         """
-        client_params = self._get_client_params()
-        return AsyncOpenAI(**client_params)
+        try:
+            loop: Any = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        with self._client_lock:
+            if self._client is not None:
+                if self._client_loop is None:
+                    # Created outside a loop (e.g. warmed up on a worker
+                    # thread); adopt the loop that uses it first.
+                    self._client_loop = loop
+                    return self._client
+                if loop is None or self._client_loop is loop:
+                    return self._client
+
+            client_params = self._get_client_params()
+            self._client = AsyncOpenAI(**client_params)
+            self._client_loop = loop
+            return self._client
 
     @property
     def name(self) -> str:

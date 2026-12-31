@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import sys
+import threading
 import warnings
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -360,6 +361,8 @@ class BuAgentCLI:
   - Tool calls and model thinking are collapsed by default
   - Use Shift+Up/Down to move the focus between blocks, fold targets and the input box
   - Use Up/Down in the input box to browse submitted input history
+  - Ctrl+P/Ctrl+N also browse history (in Windows 10 ConPTY terminals such as
+    VS Code, Up/Down and the mouse wheel scroll the transcript instead)
   - With a block selected, press Enter (or click) to expand/collapse it;
     expanding a tool call shows its arguments while the result stays collapsed
     until you expand the result too (Enter/click again)
@@ -408,6 +411,8 @@ Tips:
   - Tool calls and model thinking are collapsed by default
   - Use Shift+Up/Down to move the focus between blocks, fold targets and the input box
   - Use Up/Down in the input box to browse submitted input history
+  - Ctrl+P/Ctrl+N also browse history (in Windows 10 ConPTY terminals such as
+    VS Code, Up/Down and the mouse wheel scroll the transcript instead)
   - With a block selected, press Enter (or click) to expand/collapse it;
     expanding a tool call shows its arguments while the result stays collapsed
     until you expand the result too (Enter/click again)
@@ -935,10 +940,32 @@ Tips:
             if self._should_exit:
                 break
 
+    def _prewarm_llm_client(self) -> None:
+        """Build the LLM HTTP client off the UI thread.
+
+        The first ``get_client()`` call constructs an httpx AsyncClient (TLS
+        setup, proxy detection), which blocks for 1-2 seconds on Windows.
+        Warming it in a daemon thread keeps the first Enter press responsive;
+        the cached client is then reused for every request.
+        """
+        llm = getattr(self._agent, "llm", None)
+        get_client = getattr(llm, "get_client", None)
+        if not callable(get_client):
+            return
+
+        def warm() -> None:
+            with suppress(Exception):
+                get_client()
+
+        threading.Thread(
+            target=warm, daemon=True, name="llm-client-prewarm"
+        ).start()
+
     async def run(self):
         """Run the interactive CLI."""
         self._should_exit = False
         self._plain_printed = 0
+        self._prewarm_llm_client()
 
         try:
             if not (sys.stdin.isatty() and sys.stdout.isatty()):

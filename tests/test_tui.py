@@ -1073,7 +1073,9 @@ def test_shift_up_down_moves_focus_and_plain_up_down_navigate_history():
         with create_pipe_input() as pipe_input, create_app_session(
             input=pipe_input, output=DummyOutput()
         ):
-            ui = TranscriptUI(view, on_submit=lambda _text: True)
+            ui = TranscriptUI(
+                view, on_submit=lambda _text: True, wheel_as_arrows=False
+            )
             task = asyncio.create_task(ui.run_async())
             try:
                 await asyncio.sleep(0.1)
@@ -1276,6 +1278,121 @@ def test_wheel_as_scroll_keys_scrolls_instead_of_selecting():
                 assert ui.scroll_top < moved
                 assert (view.selected, view.selected_part) == selected_before
 
+                pipe_input.send_text("\x04")
+                await asyncio.wait_for(task, timeout=1)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_wheel_as_arrows_scrolls_and_keeps_input_and_history():
+    """In ConPTY terminals the wheel arrives as Up/Down arrow keys.
+
+    Up/Down must scroll the transcript (so the wheel scrolls) without
+    touching the input draft or selection, while Ctrl+P/Ctrl+N still navigate
+    the submitted history.
+    """
+
+    async def scenario() -> None:
+        view = _long_view()
+        with create_pipe_input() as pipe_input, create_app_session(
+            input=pipe_input, output=DummyOutput()
+        ):
+            ui = TranscriptUI(
+                view, on_submit=lambda _text: True, wheel_as_arrows=True
+            )
+            task = asyncio.create_task(ui.run_async())
+            try:
+                await asyncio.sleep(0.1)
+                for text in ("first", "second"):
+                    pipe_input.send_text(text)
+                    await asyncio.sleep(0.05)
+                    pipe_input.send_text("\r")
+                    await asyncio.sleep(0.05)
+                assert ui.input_buffer.text == ""
+
+                pipe_input.send_text("draft")
+                await asyncio.sleep(0.05)
+                ui.scroll_to_bottom()
+                await asyncio.sleep(0.1)
+                bottom = ui.scroll_top
+                assert bottom > 0
+
+                # Wheel up/down = Up/Down arrow keys: scroll, keep the draft.
+                pipe_input.send_text("\x1b[A")
+                await asyncio.sleep(0.1)
+                assert ui.scroll_top < bottom
+                assert ui.input_buffer.text == "draft"
+                assert ui.input_buffer.cursor_position == len("draft")
+
+                moved = ui.scroll_top
+                pipe_input.send_text("\x1b[B")
+                await asyncio.sleep(0.1)
+                assert ui.scroll_top > moved
+                assert ui.input_buffer.text == "draft"
+
+                # Ctrl+P/Ctrl+N still browse the submitted history.
+                pipe_input.send_text("\x10")
+                await asyncio.sleep(0.05)
+                assert ui.input_buffer.text == "second"
+                pipe_input.send_text("\x10")
+                await asyncio.sleep(0.05)
+                assert ui.input_buffer.text == "first"
+                pipe_input.send_text("\x0e")
+                await asyncio.sleep(0.05)
+                assert ui.input_buffer.text == "second"
+                pipe_input.send_text("\x0e")
+                await asyncio.sleep(0.05)
+                assert ui.input_buffer.text == "draft"
+
+                hint = _fragments_text(ui._status_fragments())
+                assert "Ctrl+P/N: history" in hint
+
+                ui.input_buffer.reset()
+                await asyncio.sleep(0.05)
+                pipe_input.send_text("\x04")
+                await asyncio.wait_for(task, timeout=1)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_mouse_wheel_does_not_change_input_text():
+    async def scenario() -> None:
+        view = _long_view()
+        with create_pipe_input() as pipe_input, create_app_session(
+            input=pipe_input, output=DummyOutput()
+        ):
+            ui = TranscriptUI(view, wheel_as_arrows=False)
+            task = asyncio.create_task(ui.run_async())
+            try:
+                await asyncio.sleep(0.1)
+                pipe_input.send_text("draft")
+                await asyncio.sleep(0.05)
+                ui.scroll_to_bottom()
+                await asyncio.sleep(0.1)
+                bottom = ui.scroll_top
+                assert bottom > 0
+
+                pipe_input.send_text("\x1b[<64;1;1M")  # SGR wheel up
+                await asyncio.sleep(0.1)
+                assert ui.scroll_top < bottom
+                assert ui.input_buffer.text == "draft"
+                assert ui.input_buffer.cursor_position == len("draft")
+
+                pipe_input.send_text("\x1b[<65;1;1M")  # SGR wheel down
+                await asyncio.sleep(0.1)
+                assert ui.scroll_top == bottom
+                assert ui.input_buffer.text == "draft"
+
+                ui.input_buffer.reset()
+                await asyncio.sleep(0.05)
                 pipe_input.send_text("\x04")
                 await asyncio.wait_for(task, timeout=1)
             finally:

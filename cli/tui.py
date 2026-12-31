@@ -7,6 +7,11 @@ or by selecting a target (Shift+Up/Down) and pressing Enter while the input
 line is empty. Plain Up/Down navigate the submitted input history. The
 transcript scrolls with the mouse wheel, PageUp/PageDown, Home/End (when the
 input is empty) and Ctrl+Home / Ctrl+End.
+
+In terminals that report the mouse wheel as plain Up/Down arrow keys (ConPTY
+on Windows 10, e.g. the VS Code terminal), wheel and arrow keys cannot be
+told apart. There Up/Down scroll the transcript (so the wheel works) and
+history is available on Ctrl+P / Ctrl+N.
 """
 
 from __future__ import annotations
@@ -61,7 +66,47 @@ BLOCK_HINT_TEXT = (
     "Up/Down: history  |  PgUp/PgDn or wheel: scroll  |  Ctrl+C: interrupt  |  Ctrl+D: exit"
 )
 
+WHEEL_AS_ARROWS_INPUT_HINT_TEXT = (
+    "Enter: send  |  Up/Down or wheel: scroll  |  Ctrl+P/N: history  |  "
+    "Shift+Up/Down: select block  |  PgUp/PgDn: scroll  |  Ctrl+C: interrupt  |  Ctrl+D: exit"
+)
+
+WHEEL_AS_ARROWS_BLOCK_HINT_TEXT = (
+    "Enter/click: expand or collapse  |  Shift+Up/Down: move cursor  |  "
+    "Up/Down or wheel: scroll  |  Ctrl+P/N: history  |  Ctrl+C: interrupt  |  Ctrl+D: exit"
+)
+
 SCROLL_STEP = 3
+
+
+def _wheel_arrives_as_arrows() -> bool:
+    """Return True when the terminal turns mouse wheel events into Up/Down.
+
+    ConPTY on Windows 10 (used by the VS Code integrated terminal and similar
+    hosts) neither forwards mouse tracking to the terminal nor turns terminal
+    mouse reports back into console mouse events. xterm.js therefore converts
+    wheel events into Up/Down arrow keys, which are indistinguishable from real
+    arrow key presses. Newer ConPTY builds (Windows 11) pass mouse events
+    through, so the default history binding stays there.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32.GetConsoleWindow.restype = ctypes.c_void_p
+        hwnd = kernel32.GetConsoleWindow()
+        if not hwnd:
+            return False
+        class_name = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(ctypes.c_void_p(hwnd), class_name, 256)
+        if class_name.value != "PseudoConsoleWindow":
+            return False
+        return sys.getwindowsversion().build < 22000
+    except Exception:
+        return False
 
 # Windows console input mode flags (wincon.h).
 _ENABLE_MOUSE_INPUT = 0x0010
@@ -682,6 +727,7 @@ class TranscriptUI:
         on_exit: Callable[[], None] | None = None,
         get_status: Callable[[], str] | None = None,
         get_badge: Callable[[], str] | None = None,
+        wheel_as_arrows: bool | None = None,
     ) -> None:
         self.transcript = transcript
         self.prompt_prefix = prompt_prefix
@@ -690,6 +736,11 @@ class TranscriptUI:
         self.on_exit = on_exit
         self.get_status = get_status
         self.get_badge = get_badge
+        self.wheel_as_arrows = (
+            _wheel_arrives_as_arrows()
+            if wheel_as_arrows is None
+            else wheel_as_arrows
+        )
         self.input_buffer = Buffer(multiline=False, name="cli-input")
         self.scroll_top = 0
         # Start at the top so the welcome panel is visible even on short terminals.
@@ -767,7 +818,10 @@ class TranscriptUI:
             self.scroll_top = max(0, self._total_lines - self._viewport_height)
 
         # Shift+Up/Down move the selection focus across blocks, fold targets and
-        # the input box; plain Up/Down navigate the submitted input history.
+        # the input box. Plain Up/Down navigate the submitted input history,
+        # except in terminals where the mouse wheel arrives as Up/Down keys:
+        # there Up/Down scroll the transcript (so the wheel scrolls) and
+        # Ctrl+P/Ctrl+N navigate history.
         @kb.add("s-up", eager=True)
         def _select_prev(event) -> None:
             self._move_selection(-1)
@@ -777,10 +831,24 @@ class TranscriptUI:
             self._move_selection(1)
 
         @kb.add("up", eager=True)
+        def _up(event) -> None:
+            if self.wheel_as_arrows:
+                self.scroll_lines(-1)
+            else:
+                self.input_buffer.history_backward()
+
+        @kb.add("down", eager=True)
+        def _down(event) -> None:
+            if self.wheel_as_arrows:
+                self.scroll_lines(1)
+            else:
+                self.input_buffer.history_forward()
+
+        @kb.add("c-p", eager=True)
         def _history_prev(event) -> None:
             self.input_buffer.history_backward()
 
-        @kb.add("down", eager=True)
+        @kb.add("c-n", eager=True)
         def _history_next(event) -> None:
             self.input_buffer.history_forward()
 
@@ -974,16 +1042,22 @@ class TranscriptUI:
     def scroll_to_bottom(self) -> None:
         self.scroll_lines(10**9)
 
+    def _hint_text(self) -> str:
+        selected = self.transcript.selected is not None
+        if self.wheel_as_arrows:
+            return (
+                WHEEL_AS_ARROWS_BLOCK_HINT_TEXT
+                if selected
+                else WHEEL_AS_ARROWS_INPUT_HINT_TEXT
+            )
+        return BLOCK_HINT_TEXT if selected else INPUT_HINT_TEXT
+
     def _status_fragments(self):
         text = ""
         if self.get_status is not None:
             text = self.get_status()
         if not text:
-            hint = (
-                INPUT_HINT_TEXT
-                if self.transcript.selected is None
-                else BLOCK_HINT_TEXT
-            )
+            hint = self._hint_text()
             max_top = max(0, self._total_lines - self._viewport_height)
             if not self.follow_tail and self.scroll_top < max_top:
                 first = self.scroll_top + 1

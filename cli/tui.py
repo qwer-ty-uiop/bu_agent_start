@@ -13,10 +13,11 @@ from __future__ import annotations
 import asyncio
 import re
 import shutil
+import sys
 import time
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
@@ -65,6 +66,11 @@ BLOCK_HINT_TEXT = (
 )
 
 SCROLL_STEP = 3
+
+# Windows console input mode flags (wincon.h).
+_ENABLE_MOUSE_INPUT = 0x0010
+_ENABLE_QUICK_EDIT_MODE = 0x0040
+_ENABLE_EXTENDED_FLAGS = 0x0080
 
 _ANSI_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_])"
@@ -148,6 +154,10 @@ class TranscriptView:
     def _changed(self) -> None:
         if self.on_change is not None:
             self.on_change()
+
+    def clone(self) -> "TranscriptView":
+        """Return an independent copy of the current blocks (for forked sessions)."""
+        return TranscriptView(blocks=[replace(block) for block in self.blocks])
 
     def add_system(self, text: str, *, error: bool = False) -> int:
         self.blocks.append(
@@ -673,6 +683,7 @@ class TranscriptUI:
         on_interrupt: Callable[[], None] | None = None,
         on_exit: Callable[[], None] | None = None,
         get_status: Callable[[], str] | None = None,
+        get_badge: Callable[[], str] | None = None,
     ) -> None:
         self.transcript = transcript
         self.prompt_prefix = prompt_prefix
@@ -680,6 +691,7 @@ class TranscriptUI:
         self.on_interrupt = on_interrupt
         self.on_exit = on_exit
         self.get_status = get_status
+        self.get_badge = get_badge
         self.input_buffer = Buffer(multiline=False, name="cli-input")
         self.scroll_top = 0
         # Start at the top so the welcome panel is visible even on short terminals.
@@ -692,6 +704,25 @@ class TranscriptUI:
         self.transcript.on_change = self.invalidate
         self.input_buffer.on_text_changed += self._on_input_edited
         self.input_buffer.on_cursor_position_changed += self._on_input_edited
+
+    def mount_transcript(
+        self,
+        transcript: TranscriptView,
+        *,
+        scroll_top: int = 0,
+        follow_tail: bool = False,
+    ) -> None:
+        """Switch the UI to another session's transcript view."""
+        if transcript is self.transcript:
+            return
+        self.transcript.on_change = None
+        self.transcript = transcript
+        transcript.on_change = self.invalidate
+        self.scroll_top = scroll_top
+        self.follow_tail = follow_tail
+        self._total_lines = 0
+        self._reveal_selected = False
+        self.invalidate()
 
     def _on_input_edited(self, _buffer=None) -> None:
         self._select_input()
@@ -743,6 +774,14 @@ class TranscriptUI:
         @kb.add("down", eager=True)
         def _select_next(event) -> None:
             self._move_selection(1)
+
+        # Handle Windows console mouse events ourselves instead of relying on
+        # prompt_toolkit's default binding, which only works for specific
+        # Win32 output classes and can fail coordinate lookups. Scroll events
+        # always scroll the transcript and never change the selection/focus.
+        @kb.add(Keys.WindowsMouseEvent, eager=True)
+        def _windows_mouse(event) -> None:
+            self._handle_windows_mouse_event(event.data)
 
         @kb.add("pageup", eager=True)
         def _page_up(event) -> None:
@@ -796,6 +835,69 @@ class TranscriptUI:
                 self.app.exit()
 
         return kb
+
+    def _handle_windows_mouse_event(self, data: str) -> None:
+        """Handle a prompt_toolkit ``Keys.WindowsMouseEvent`` payload.
+
+        Payload format: ``"<button>;<event_type>;<x>;<y>"``. Scroll events
+        always scroll the transcript regardless of cursor coordinates; other
+        mouse events are translated to layout coordinates and dispatched to the
+        renderer's mouse handler so clicks still work.
+        """
+        try:
+            pieces = data.split(";")
+            if len(pieces) < 4:
+                return
+            button_name = pieces[0]
+            event_type_name = pieces[1]
+            x = int(pieces[2])
+            y = int(pieces[3])
+        except (AttributeError, TypeError, ValueError):
+            return
+
+        if event_type_name == MouseEventType.SCROLL_UP.value:
+            self.scroll_lines(-SCROLL_STEP)
+            return
+        if event_type_name == MouseEventType.SCROLL_DOWN.value:
+            self.scroll_lines(SCROLL_STEP)
+            return
+
+        try:
+            event_type = MouseEventType(event_type_name)
+            button = MouseButton(button_name)
+        except ValueError:
+            return
+
+        try:
+            # Win32Output, Windows10_Output and ConEmuOutput all expose the
+            # underlying Win32Output as ``win32_output`` (or are one).
+            output = self.app.renderer.output
+            win32_output = getattr(output, "win32_output", output)
+            get_info = getattr(win32_output, "get_win32_screen_buffer_info", None)
+            info = get_info() if get_info is not None else None
+            if info is not None:
+                rows_above = (
+                    info.dwCursorPosition.Y - self.app.renderer._cursor_pos.y
+                )
+                y -= rows_above
+            handlers = self.app.renderer.mouse_handlers.mouse_handlers
+            if not (0 <= y < len(handlers)):
+                return
+            row = handlers[y]
+            if not (0 <= x < len(row)):
+                return
+            handler = row[x]
+            handler(
+                MouseEvent(
+                    position=Point(x=x, y=y),
+                    event_type=event_type,
+                    button=button,
+                    modifiers=frozenset(),
+                )
+            )
+        except Exception:
+            # Malformed or out-of-bounds mouse events must never break the UI.
+            return
 
     def _move_selection(self, delta: int) -> None:
         """Move the selection cursor across fold targets and the input box."""
@@ -877,6 +979,14 @@ class TranscriptUI:
                 )
             else:
                 text = hint
+        badge = ""
+        if self.get_badge is not None:
+            try:
+                badge = self.get_badge()
+            except Exception:
+                badge = ""
+        if badge:
+            text = f"[{badge}] {text}"
         return [("class:status", text)]
 
     def _make_mouse_handler(self, target: tuple[int, str] | None):
@@ -1028,14 +1138,97 @@ class TranscriptUI:
     def exit(self) -> None:
         self.app.exit()
 
-    async def run_async(self):
-        spinner = asyncio.create_task(self._spinner_loop())
+    def _windows_console_mouse_mode(self):
+        """Return ``(apply, restore)`` callbacks for Windows console mouse mode.
+
+        prompt_toolkit clears ``ENABLE_QUICK_EDIT_MODE`` without setting
+        ``ENABLE_EXTENDED_FLAGS``, which some Windows builds ignore. When
+        QuickEdit stays enabled the console consumes wheel events to scroll its
+        own buffer and the application never receives them. The mode is read
+        before the app starts so ``restore`` can put QuickEdit back exactly as
+        the user had it.
+        """
+        if sys.platform != "win32":
+            return None
+        reader = getattr(self.app.input, "console_input_reader", None)
+        handle = getattr(reader, "handle", None)
+        if handle is None:
+            return None
         try:
-            return await self.app.run_async()
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            get_mode = kernel32.GetConsoleMode
+            get_mode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            get_mode.restype = wintypes.BOOL
+            set_mode = kernel32.SetConsoleMode
+            set_mode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            set_mode.restype = wintypes.BOOL
+        except Exception:
+            return None
+
+        if hasattr(handle, "value"):
+            handle = handle.value
+        mode = wintypes.DWORD()
+        if not get_mode(handle, ctypes.byref(mode)):
+            return None
+        base = mode.value
+
+        def apply() -> None:
+            current = wintypes.DWORD()
+            if not get_mode(handle, ctypes.byref(current)):
+                return
+            wanted = (
+                current.value | _ENABLE_MOUSE_INPUT | _ENABLE_EXTENDED_FLAGS
+            ) & ~_ENABLE_QUICK_EDIT_MODE
+            if wanted != current.value:
+                set_mode(handle, wanted)
+
+        def restore() -> None:
+            current = wintypes.DWORD()
+            if not get_mode(handle, ctypes.byref(current)):
+                return
+            value = current.value & ~(
+                _ENABLE_MOUSE_INPUT | _ENABLE_QUICK_EDIT_MODE
+            )
+            value |= base & (
+                _ENABLE_MOUSE_INPUT
+                | _ENABLE_QUICK_EDIT_MODE
+                | _ENABLE_EXTENDED_FLAGS
+            )
+            set_mode(handle, value)
+
+        return apply, restore
+
+    async def run_async(self):
+        mouse_mode = self._windows_console_mouse_mode()
+        spinner = asyncio.create_task(self._spinner_loop())
+        run_task = asyncio.create_task(self.app.run_async())
+        try:
+            if mouse_mode is not None:
+                # prompt_toolkit's renderer enables mouse support during the
+                # first render; wait for that before adding extended flags.
+                apply_mouse, _restore_mouse = mouse_mode
+                for _ in range(100):
+                    if run_task.done() or getattr(
+                        self.app.renderer, "_mouse_support_enabled", False
+                    ):
+                        break
+                    await asyncio.sleep(0.02)
+                if not run_task.done():
+                    apply_mouse()
+            return await run_task
         finally:
+            if not run_task.done():
+                run_task.cancel()
+                await asyncio.gather(run_task, return_exceptions=True)
             spinner.cancel()
             with suppress(asyncio.CancelledError):
                 await spinner
+            if mouse_mode is not None:
+                with suppress(Exception):
+                    mouse_mode[1]()
 
 
 def spinner_frame() -> str:

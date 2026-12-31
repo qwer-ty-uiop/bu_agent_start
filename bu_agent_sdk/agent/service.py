@@ -60,7 +60,7 @@ import random
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from bu_agent_sdk.agent.compaction import CompactionConfig, CompactionService
@@ -269,6 +269,59 @@ class Agent:
         """Clear the message history and token usage."""
         self._messages = []
         self._token_cost.clear_history()
+
+    def fork(
+        self,
+        *,
+        system_prompt: str | None = None,
+        dependency_overrides: dict | None = None,
+    ) -> "Agent":
+        """Create an independent copy of this agent with the same context.
+
+        The returned agent shares the LLM, tool definitions and configuration
+        but owns its message history (deep-copied), token accounting, tool
+        gate and compaction service. Mutating either agent afterwards (new
+        turns, compaction, tool-result folding) never affects the other.
+
+        Args:
+            system_prompt: Optional replacement system prompt.
+            dependency_overrides: Optional replacement dependency overrides.
+                Callers that inject a workspace context should pass overrides
+                bound to the fork's own context.
+        """
+        if dependency_overrides is not None:
+            overrides = dict(dependency_overrides)
+        elif self.dependency_overrides is not None:
+            overrides = dict(self.dependency_overrides)
+        else:
+            overrides = None
+        clone = Agent(
+            llm=self.llm,
+            tools=list(self.tools),
+            system_prompt=(
+                self.system_prompt if system_prompt is None else system_prompt
+            ),
+            max_iterations=self.max_iterations,
+            tool_choice=self.tool_choice,
+            compaction=(
+                replace(self.compaction)
+                if self.compaction is not None
+                else None
+            ),
+            include_cost=self.include_cost,
+            dependency_overrides=overrides,
+            ephemeral_storage_path=self.ephemeral_storage_path,
+            ephemeral_max_chars=self.ephemeral_max_chars,
+            require_done_tool=self.require_done_tool,
+            llm_max_retries=self.llm_max_retries,
+            llm_retry_base_delay=self.llm_retry_base_delay,
+            llm_retry_max_delay=self.llm_retry_max_delay,
+            llm_retryable_status_codes=set(self.llm_retryable_status_codes),
+        )
+        clone._messages = [
+            message.model_copy(deep=True) for message in self._messages
+        ]
+        return clone
 
     def load_history(self, messages: list[BaseMessage]) -> None:
         """Load message history to continue a previous conversation.

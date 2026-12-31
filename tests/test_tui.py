@@ -1,15 +1,19 @@
 """Tests for the collapsible CLI transcript view and key bindings."""
 
 import asyncio
+import ctypes
 import io
 from contextlib import suppress
 from types import SimpleNamespace
 
 from prompt_toolkit.application import create_app_session
-from prompt_toolkit.data_structures import Point
+from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.key_binding import KeyPress
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.win32 import Win32Output
 from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
 
@@ -568,6 +572,280 @@ def test_pipe_input_mouse_wheel_scrolls():
                     await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+class _FakeWin32Output(Win32Output):
+    """Minimal Win32Output stand-in with configurable console cursor row."""
+
+    def __init__(self, cursor_y: int = 100, rows: int = 40, columns: int = 80):
+        object.__setattr__(self, "_dummy", DummyOutput())
+        object.__setattr__(self, "_cursor_y", cursor_y)
+        object.__setattr__(self, "_rows", rows)
+        object.__setattr__(self, "_columns", columns)
+
+    def __getattribute__(self, name):
+        if name in (
+            "_dummy",
+            "_cursor_y",
+            "_rows",
+            "_columns",
+            "__class__",
+            "__dict__",
+            "get_size",
+            "get_win32_screen_buffer_info",
+            "get_default_color_depth",
+        ):
+            return object.__getattribute__(self, name)
+        dummy = object.__getattribute__(self, "_dummy")
+        if hasattr(dummy, name):
+            return getattr(dummy, name)
+        return object.__getattribute__(self, name)
+
+    def get_size(self):
+        return Size(
+            rows=object.__getattribute__(self, "_rows"),
+            columns=object.__getattribute__(self, "_columns"),
+        )
+
+    def get_default_color_depth(self):
+        return object.__getattribute__(self, "_dummy").get_default_color_depth()
+
+    def get_win32_screen_buffer_info(self):
+        cursor_y = object.__getattribute__(self, "_cursor_y")
+        rows = object.__getattribute__(self, "_rows")
+        columns = object.__getattribute__(self, "_columns")
+        return SimpleNamespace(
+            dwCursorPosition=SimpleNamespace(X=0, Y=cursor_y),
+            srWindow=SimpleNamespace(
+                Top=0, Left=0, Right=columns - 1, Bottom=rows - 1
+            ),
+            dwSize=SimpleNamespace(X=columns, Y=200),
+            wAttributes=15,
+        )
+
+
+def _send_windows_mouse(pipe_input, payload: str) -> None:
+    pipe_input._buffer.append(KeyPress(Keys.WindowsMouseEvent, payload))
+    ctypes.windll.kernel32.SetEvent(pipe_input._event)
+
+
+def test_handle_windows_mouse_event_scrolls_and_ignores_bad_payloads():
+    view = _long_view()
+    with create_pipe_input() as pipe_input, create_app_session(
+        input=pipe_input, output=DummyOutput()
+    ):
+        ui = TranscriptUI(view)
+        ui._render_viewport()
+        ui.scroll_to_bottom()
+        ui._render_viewport()
+        bottom = ui.scroll_top
+        view.select(5)
+        collapsed = [block.collapsed for block in view.blocks]
+        # Pipe input has no console handle; the helper must fail gracefully.
+        assert ui._windows_console_mouse_mode() is None
+
+        # Scroll events never depend on coordinates and never change selection.
+        ui._handle_windows_mouse_event("NONE;SCROLL_UP;9999;9999")
+        assert ui.scroll_top < bottom
+        assert ui.follow_tail is False
+        assert view.selected == 5
+        assert [block.collapsed for block in view.blocks] == collapsed
+
+        ui._handle_windows_mouse_event("NONE;SCROLL_DOWN;0;0")
+        assert ui.scroll_top == bottom
+        assert ui.follow_tail is True
+        assert view.selected == 5
+        assert [block.collapsed for block in view.blocks] == collapsed
+
+        # Malformed or out-of-range payloads are ignored without raising.
+        for payload in (
+            "",
+            "NONE",
+            "NONE;SCROLL_UP",
+            "NONE;SCROLL_UP;not-a-number;1",
+            "NONE;MOUSE_UP;-1;9999",
+            "LEFT;NOT_AN_EVENT;0;0",
+        ):
+            ui._handle_windows_mouse_event(payload)
+        assert ui.scroll_top == bottom
+        assert view.selected == 5
+        assert [block.collapsed for block in view.blocks] == collapsed
+
+
+def test_windows_mouse_wheel_scrolls_without_changing_selection_or_focus():
+    async def scenario() -> None:
+        view = _long_view()
+        with create_pipe_input() as pipe_input, create_app_session(
+            input=pipe_input, output=DummyOutput()
+        ):
+            ui = TranscriptUI(view)
+            task = asyncio.create_task(ui.run_async())
+            try:
+                await asyncio.sleep(0.1)
+                view.select(5)
+                ui.scroll_to_bottom()
+                await asyncio.sleep(0.1)
+                bottom = ui.scroll_top
+                assert bottom > 0
+                collapsed = [block.collapsed for block in view.blocks]
+                rows = ui.app.output.get_size().rows
+
+                # Wheel over the transcript scrolls the page, keeps selection.
+                _send_windows_mouse(pipe_input, "NONE;SCROLL_UP;5;5")
+                await asyncio.sleep(0.1)
+                assert ui.scroll_top < bottom
+                assert ui.follow_tail is False
+                assert view.selected == 5
+                assert view.selected_part == "block"
+                assert [block.collapsed for block in view.blocks] == collapsed
+
+                _send_windows_mouse(pipe_input, "NONE;SCROLL_DOWN;5;5")
+                await asyncio.sleep(0.1)
+                assert ui.scroll_top == bottom
+                assert ui.follow_tail is True
+                assert view.selected == 5
+
+                # Wheel over the input line or status line still only scrolls;
+                # it must not move focus or toggle blocks.
+                for y in (0, rows - 2, rows - 1):
+                    _send_windows_mouse(pipe_input, f"NONE;SCROLL_UP;0;{y}")
+                    await asyncio.sleep(0.1)
+                    assert ui.scroll_top < bottom
+                    assert view.selected == 5
+                    assert [block.collapsed for block in view.blocks] == collapsed
+                    assert ui.app.layout.current_buffer is ui.input_buffer
+                    assert ui.input_buffer.text == ""
+                    ui.scroll_to_bottom()
+                    await asyncio.sleep(0.1)
+
+                pipe_input.send_text("\x04")
+                await asyncio.wait_for(task, timeout=1)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_windows_mouse_click_translates_win32_coordinates():
+    async def scenario() -> None:
+        view = _long_view()
+        output = _FakeWin32Output(cursor_y=100)
+        with create_pipe_input() as pipe_input, create_app_session(
+            input=pipe_input, output=output
+        ):
+            ui = TranscriptUI(view)
+            task = asyncio.create_task(ui.run_async())
+            try:
+                await asyncio.sleep(0.1)
+                cursor = ui.app.renderer._cursor_pos
+                assert cursor.y > 0
+                ui.scroll_to_top()
+                await asyncio.sleep(0.1)
+
+                # Wheel scrolls even though coordinates use the console buffer.
+                _send_windows_mouse(pipe_input, "NONE;SCROLL_DOWN;5;50")
+                await asyncio.sleep(0.1)
+                assert ui.scroll_top > 0
+                ui.scroll_to_top()
+                await asyncio.sleep(0.1)
+
+                # A click is translated from console buffer coordinates to the
+                # layout row and toggles the block under the cursor.
+                target_line = next(
+                    i for i, target in enumerate(view.line_targets) if target
+                )
+                target_index, target_part = view.line_targets[target_line]
+                assert target_part == "block"
+                block = view.blocks[target_index]
+                assert block.collapsed is True
+                rows_above = 100 - cursor.y
+                layout_y = target_line - ui.scroll_top
+                _send_windows_mouse(
+                    pipe_input, f"LEFT;MOUSE_UP;0;{layout_y + rows_above}"
+                )
+                await asyncio.sleep(0.1)
+                assert block.collapsed is False
+                assert view.selected == target_index
+
+                # A button-less MOUSE_UP must not toggle the block again.
+                _send_windows_mouse(
+                    pipe_input, f"NONE;MOUSE_UP;0;{layout_y + rows_above}"
+                )
+                await asyncio.sleep(0.1)
+                assert block.collapsed is False
+
+                # A wheel event never toggles even with a non-NONE button.
+                _send_windows_mouse(pipe_input, "LEFT;SCROLL_UP;0;0")
+                await asyncio.sleep(0.1)
+                assert block.collapsed is False
+                assert ui.scroll_top >= 0
+
+                pipe_input.send_text("\x04")
+                await asyncio.wait_for(task, timeout=1)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_windows_console_mouse_mode_restores_original_flags(monkeypatch):
+    view = _long_view()
+    with create_pipe_input() as pipe_input, create_app_session(
+        input=pipe_input, output=DummyOutput()
+    ):
+        ui = TranscriptUI(view)
+        state = {"mode": 0x0040}  # QuickEdit enabled before the app starts
+
+        class _FakeFn:
+            argtypes = None
+            restype = None
+
+            def __init__(self, fn):
+                self._fn = fn
+
+            def __call__(self, *args):
+                return self._fn(*args)
+
+        class _FakeKernel32:
+            def __init__(self):
+                self.GetConsoleMode = _FakeFn(self._get_mode)
+                self.SetConsoleMode = _FakeFn(self._set_mode)
+
+            def _get_mode(self, _handle, ptr):
+                ptr._obj.value = state["mode"]
+                return 1
+
+            def _set_mode(self, _handle, value):
+                state["mode"] = value
+                return 1
+
+        monkeypatch.setattr(
+            ctypes, "WinDLL", lambda *args, **kwargs: _FakeKernel32()
+        )
+        ui.app.input = SimpleNamespace(
+            console_input_reader=SimpleNamespace(handle=123)
+        )
+
+        mode = ui._windows_console_mouse_mode()
+        assert mode is not None
+        apply, restore = mode
+
+        # Renderer enabled mouse input but QuickEdit clearing was ignored.
+        state["mode"] = 0x0040 | 0x0010
+        apply()
+        assert state["mode"] & 0x0080  # ENABLE_EXTENDED_FLAGS
+        assert state["mode"] & 0x0010  # ENABLE_MOUSE_INPUT
+        assert not state["mode"] & 0x0040  # QuickEdit disabled
+
+        # On exit the renderer clears mouse input; restore brings QuickEdit back.
+        state["mode"] &= ~0x0010
+        restore()
+        assert state["mode"] & 0x0040
+        assert not state["mode"] & 0x0010
 
 
 def test_wrap_uses_display_width_and_strips_ansi():

@@ -6,8 +6,11 @@ Pure UI logic - receives pre-configured Agent and context.
 
 import asyncio
 import json
+import logging
 import sys
-from contextlib import suppress
+import warnings
+from contextlib import contextmanager, suppress
+from pathlib import Path
 
 from rich.console import Console
 from rich.markup import escape
@@ -25,6 +28,12 @@ from bu_agent_sdk.agent import (
 from bu_agent_sdk.llm.messages import SystemMessage
 from bu_agent_sdk.sessions import SessionRecord, SessionStore
 from bu_agent_sdk.skills import SkillCatalog, load_skill
+from cli.session_manager import (
+    SessionError,
+    SessionManager,
+    SessionRuntime,
+    is_busy,
+)
 from cli.tui import TranscriptUI, TranscriptView, spinner_frame
 from tools import SandboxContext
 from tools.todos import STATUS_MARKS, export_todos, import_todos
@@ -85,38 +94,180 @@ class BuAgentCLI:
             session: The currently active session record
         """
         self._console = Console()
-        self._agent = agent
-        self._ctx = context
         self._catalog = catalog or SkillCatalog()
         self._mcp_summary = mcp_summary
         self._store = store
-        self._session = session
-        self._step_number = 0
-        self._transcript = TranscriptView()
+        main = SessionRuntime(
+            id=session.id if session is not None else "main",
+            kind="main",
+            label="main",
+            agent=agent,
+            ctx=context,
+            transcript=TranscriptView(),
+            persisted=store is not None and session is not None,
+            session_record=session,
+        )
+        self._sessions = SessionManager(main)
         self._tui: TranscriptUI | None = None
-        self._task: asyncio.Task | None = None
-        self._running = False
-        self._status_message = ""
         self._should_exit = False
-        self._plain_printed = 0
+
+    # ------------------------------------------------------------------
+    # Active-session accessors (kept as properties so existing helpers and
+    # tests that reference the active agent/transcript keep working).
+    # ------------------------------------------------------------------
+
+    @property
+    def _agent(self) -> Agent:
+        return self._sessions.active.agent
+
+    @property
+    def _ctx(self) -> SandboxContext:
+        return self._sessions.active.ctx
+
+    @_ctx.setter
+    def _ctx(self, value: SandboxContext) -> None:
+        self._sessions.active.ctx = value
+
+    @property
+    def _transcript(self) -> TranscriptView:
+        return self._sessions.active.transcript
+
+    @property
+    def _session(self) -> SessionRecord | None:
+        return self._sessions.active.session_record
+
+    @_session.setter
+    def _session(self, value: SessionRecord | None) -> None:
+        self._sessions.active.session_record = value
+
+    @property
+    def _task(self) -> asyncio.Task | None:
+        return self._sessions.active.task
+
+    @_task.setter
+    def _task(self, value: asyncio.Task | None) -> None:
+        self._sessions.active.task = value
+
+    @property
+    def _step_number(self) -> int:
+        return self._sessions.active.step_number
+
+    @_step_number.setter
+    def _step_number(self, value: int) -> None:
+        self._sessions.active.step_number = value
+
+    @property
+    def _status_message(self) -> str:
+        return self._sessions.active.status_message
+
+    @_status_message.setter
+    def _status_message(self, value: str) -> None:
+        self._sessions.active.status_message = value
+
+    @property
+    def _plain_printed(self) -> int:
+        return self._sessions.active.plain_printed
+
+    @_plain_printed.setter
+    def _plain_printed(self, value: int) -> None:
+        self._sessions.active.plain_printed = value
 
     def _emit_rich(self, text: str, *, error: bool = False) -> None:
         """Print a Rich-markup line, or append a transcript block in TUI mode."""
+        self._emit_to(self._sessions.active, text, error=error)
+
+    def _emit_to(
+        self, runtime: SessionRuntime, text: str, *, error: bool = False
+    ) -> None:
         if self._tui is not None:
-            self._transcript.add_system(_strip_markup(text), error=error)
+            runtime.transcript.add_system(_strip_markup(text), error=error)
             self._tui.invalidate()
         else:
             self._console.print(text)
 
-    def _set_status(self, message: str) -> None:
-        self._status_message = message
+    def _set_status(self, message: str, runtime: SessionRuntime | None = None) -> None:
+        target = runtime or self._sessions.active
+        target.status_message = message
         if self._tui is not None:
             self._tui.invalidate()
 
     def _status_text(self) -> str:
-        if not self._status_message:
+        message = self._status_message
+        if not message:
             return ""
-        return f"{spinner_frame()} {self._status_message}..."
+        return f"{spinner_frame()} {message}..."
+
+    def _session_badge(self) -> str:
+        runtime = self._sessions.active
+        if runtime.kind == "main":
+            return "main"
+        if runtime.label and runtime.label != "fork of main":
+            return f"tmp {runtime.id} · {runtime.label}"
+        return f"tmp {runtime.id}"
+
+    def _mount_active_transcript(self) -> None:
+        if self._tui is None:
+            return
+        self._tui.mount_transcript(
+            self._sessions.active.transcript, follow_tail=True
+        )
+        self._tui.invalidate()
+
+    @contextmanager
+    def _redirect_logging_for_tui(self):
+        """Keep log records and warnings out of stderr while the TUI is active.
+
+        prompt_toolkit owns the terminal in full-screen mode; a traceback or
+        warning written to stderr (for example a tool exception logged by the
+        agent, a retry warning or a compaction warning) would overwrite the
+        rendered screen and make the TUI look corrupted. During a TUI run we
+        write logs to ``<workspace>/.sessions/agent.log`` instead and restore
+        the previous logging configuration on exit.
+        """
+        root = logging.getLogger()
+        old_handlers = list(root.handlers)
+        old_level = root.level
+        handler: logging.Handler | None = None
+        log_path: Path | None = None
+        try:
+            log_dir = Path(self._sessions.main.ctx.root_dir) / ".sessions"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / "agent.log"
+            handler = logging.FileHandler(log_path, encoding="utf-8")
+            handler.setFormatter(
+                logging.Formatter(
+                    "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s"
+                )
+            )
+            root.handlers = [handler]
+            if root.level == logging.NOTSET:
+                root.setLevel(logging.WARNING)
+        except OSError:
+            # If the log file cannot be created, silence logging instead of
+            # letting it corrupt the TUI.
+            root.handlers = [logging.NullHandler()]
+            handler = None
+
+        old_showwarning = warnings.showwarning
+
+        def _showwarning(message, category, filename, lineno, file=None, line=None):
+            logging.getLogger("py.warnings").warning(
+                "%s:%s: %s: %s",
+                filename,
+                lineno,
+                category.__name__,
+                message,
+            )
+
+        warnings.showwarning = _showwarning
+        try:
+            yield log_path
+        finally:
+            warnings.showwarning = old_showwarning
+            if handler is not None:
+                handler.close()
+            root.handlers = old_handlers
+            root.setLevel(old_level)
 
     def _print_welcome(self):
         """Print welcome message."""
@@ -183,6 +334,10 @@ class BuAgentCLI:
   [blue]/open <id>[/blue]    - Restore a saved session
   [blue]/rename <name>[/blue]- Rename the current session
   [blue]/delete <id>[/blue]  - Delete a saved session
+  [blue]/fork [label][/blue] - Fork the current context into a temporary session
+  [blue]/temps[/blue]        - List temporary sessions
+  [blue]/switch <id>[/blue]  - Switch to a session (main or temp id)
+  [blue]/close [id][/blue]   - Close a temporary session (discard)
   [blue]/usage[/blue]        - Show token usage for this session
   [blue]/todos[/blue]        - Show todo progress
 
@@ -226,6 +381,10 @@ class BuAgentCLI:
   /open <id>    - Restore a saved session
   /rename <name>- Rename the current session
   /delete <id>  - Delete a saved session
+  /fork [label] - Fork the current context into a temporary session
+  /temps        - List temporary sessions
+  /switch <id>  - Switch to a session (main or temp id)
+  /close [id]   - Close a temporary session (discard)
   /usage        - Show token usage for this session
   /todos        - Show todo progress
 
@@ -261,28 +420,36 @@ Tips:
         self._console.print(Panel(help_text, border_style="dim"))
 
     def _activate_session(self, record: SessionRecord) -> None:
-        """Load a session's history and todos into the current agent/context."""
-        self._session = record
-        self._ctx.conversation_id = record.id
+        """Load a session's history and todos into the main agent/context."""
+        runtime = self._sessions.main
+        runtime.session_record = record
+        runtime.ctx.conversation_id = record.id
         history = list(record.messages)
-        if self._agent.system_prompt:
-            history = [SystemMessage(content=self._agent.system_prompt), *history]
-        self._agent.load_history(history)
-        import_todos(self._ctx, record.todos)
+        if runtime.agent.system_prompt:
+            history = [SystemMessage(content=runtime.agent.system_prompt), *history]
+        runtime.agent.load_history(history)
+        import_todos(runtime.ctx, record.todos)
 
-    def _persist_current(self, new_messages: list) -> None:
+    def _persist_current(
+        self, new_messages: list, runtime: SessionRuntime | None = None
+    ) -> None:
         """Append this turn's messages and current todos to the active session."""
-        if self._store is None or self._session is None:
+        runtime = runtime or self._sessions.active
+        if (
+            not runtime.persisted
+            or self._store is None
+            or runtime.session_record is None
+        ):
             return
         updated = self._store.append(
-            self._session.id,
+            runtime.session_record.id,
             new_messages,
-            todos=export_todos(self._ctx),
+            todos=export_todos(runtime.ctx),
         )
         if updated is not None:
-            self._session = updated
+            runtime.session_record = updated
         for warning in self._store.warnings:
-            self._emit_rich(f"[yellow][sessions] {warning}[/yellow]")
+            self._emit_to(runtime, f"[yellow][sessions] {warning}[/yellow]")
         self._store.warnings.clear()
 
     def _token_totals(self, entries: list) -> tuple[int, int, int]:
@@ -291,35 +458,41 @@ Tips:
         completion = sum(e.usage.completion_tokens for e in entries)
         return prompt, completion, prompt + completion
 
-    def _print_usage(self, since: int | None = None) -> None:
+    def _print_usage(
+        self, since: int | None = None, runtime: SessionRuntime | None = None
+    ) -> None:
         """Display token usage for this turn (if since given) and cumulatively."""
-        history = self._agent.token_cost.usage_history
+        runtime = runtime or self._sessions.active
+        history = runtime.agent.token_cost.usage_history
         if not history:
             return
         cp, cc, ct = self._token_totals(history)
         if since is None:
-            self._emit_rich(
-                f"[dim]Tokens: session total {ct} (in {cp} / out {cc})[/]"
+            self._emit_to(
+                runtime,
+                f"[dim]Tokens: session total {ct} (in {cp} / out {cc})[/]",
             )
             return
         p, c, t = self._token_totals(history[since:])
-        self._emit_rich(
+        self._emit_to(
+            runtime,
             f"[dim]Tokens: +{t} (in {p} / out {c}) | "
-            f"session total {ct} (in {cp} / out {cc})[/]"
+            f"session total {ct} (in {cp} / out {cc})[/]",
         )
 
-    def _print_todos(self) -> None:
+    def _print_todos(self, runtime: SessionRuntime | None = None) -> None:
         """Display the current todo list with progress summary."""
-        todos = export_todos(self._ctx)
+        runtime = runtime or self._sessions.active
+        todos = export_todos(runtime.ctx)
         if not todos:
-            self._emit_rich("[dim]Todos: (empty)[/]")
+            self._emit_to(runtime, "[dim]Todos: (empty)[/]")
             return
         done = sum(1 for t in todos if t.get("status") == "completed")
         lines = [f"[dim]Todos: {done}/{len(todos)} completed[/]"]
         for i, item in enumerate(todos, 1):
             mark = STATUS_MARKS.get(item.get("status"), "[?]")
             lines.append(f"  {i}. {mark} {escape(str(item.get('content', '')))}")
-        self._emit_rich("\n".join(lines))
+        self._emit_to(runtime, "\n".join(lines))
 
     def _list_sessions(self) -> None:
         assert self._store is not None
@@ -333,7 +506,12 @@ Tips:
         if not sessions:
             self._emit_rich("No saved sessions.")
             return
-        current = self._session.id if self._session else None
+        main = self._sessions.main
+        current = (
+            main.session_record.id
+            if self._sessions.active.kind == "main" and main.session_record
+            else None
+        )
         lines = []
         for s in sessions:
             mark = " *" if s["id"] == current else "  "
@@ -344,92 +522,102 @@ Tips:
         lines.append("[dim]* = current session[/]")
         self._emit_rich("\n".join(lines))
 
-    def _flush_plain(self) -> None:
+    def _flush_plain(self, runtime: SessionRuntime | None = None) -> None:
         """Emit new transcript blocks to the console in non-TUI mode."""
-        new_blocks = self._transcript.blocks[self._plain_printed:]
+        runtime = runtime or self._sessions.active
+        new_blocks = runtime.transcript.blocks[runtime.plain_printed:]
         if not new_blocks:
             return
-        self._plain_printed = len(self._transcript.blocks)
+        runtime.plain_printed = len(runtime.transcript.blocks)
         view = TranscriptView(blocks=list(new_blocks))
         self._console.print(view.render_plain(), markup=False, highlight=False)
 
-    async def _run_agent(self, user_input: str, *, display: str | None = None):
+    async def _run_agent(
+        self,
+        user_input: str,
+        *,
+        display: str | None = None,
+        runtime: SessionRuntime | None = None,
+    ):
         """Run the agent with user input and display events."""
-        self._step_number = 0
-        start = len(self._agent.messages)
-        usage_start = len(self._agent.token_cost.usage_history)
+        runtime = runtime or self._sessions.active
+        agent = runtime.agent
+        transcript = runtime.transcript
+        runtime.step_number = 0
+        start = len(agent.messages)
+        usage_start = len(agent.token_cost.usage_history)
         interrupted = False
 
-        self._transcript.add_user(display if display is not None else user_input)
+        transcript.add_user(display if display is not None else user_input)
         if self._tui is None:
             self._console.print()
 
-        self._set_status("Thinking")
+        self._set_status("Thinking", runtime)
         stream = None
         try:
-            stream = self._agent.query_stream(user_input)
+            stream = agent.query_stream(user_input)
             async for event in stream:
                 if isinstance(event, ToolCallEvent):
-                    self._step_number += 1
-                    self._transcript.finalize_assistant()
-                    self._transcript.add_tool_call(
+                    runtime.step_number += 1
+                    transcript.finalize_assistant()
+                    transcript.add_tool_call(
                         event.tool_call_id,
-                        self._step_number,
+                        runtime.step_number,
                         event.tool,
                         _format_args(event.args),
                     )
-                    self._set_status("Executing")
+                    self._set_status("Executing", runtime)
 
                 elif isinstance(event, ToolResultEvent):
-                    self._transcript.set_tool_result(
+                    transcript.set_tool_result(
                         event.tool_call_id,
                         str(event.result),
                         event.is_error,
                     )
-                    self._set_status("Thinking")
+                    self._set_status("Thinking", runtime)
 
                 elif isinstance(event, ThinkingEvent):
-                    self._transcript.finalize_assistant()
-                    self._transcript.add_thinking(event.content)
+                    transcript.finalize_assistant()
+                    transcript.add_thinking(event.content)
 
                 elif isinstance(event, TextEvent):
-                    self._transcript.add_assistant(event.content)
+                    transcript.add_assistant(event.content)
 
                 elif isinstance(event, FinalResponseEvent):
-                    self._transcript.finalize_assistant()
+                    transcript.finalize_assistant()
 
         except asyncio.CancelledError:
             interrupted = True
             if stream is not None:
                 with suppress(Exception):
                     await stream.aclose()
-            self._transcript.finalize_assistant()
-            self._transcript.add_system("Interrupted. Partial progress kept.")
+            transcript.finalize_assistant()
+            transcript.add_system("Interrupted. Partial progress kept.")
         except KeyboardInterrupt:
             interrupted = True
             if stream is not None:
                 with suppress(Exception):
                     await stream.aclose()
-            self._transcript.finalize_assistant()
-            self._transcript.add_system("Interrupted. Partial progress kept.")
+            transcript.finalize_assistant()
+            transcript.add_system("Interrupted. Partial progress kept.")
         except Exception as e:
             if stream is not None:
                 with suppress(Exception):
                     await stream.aclose()
-            self._transcript.finalize_assistant()
-            self._transcript.add_error(f"Error: {e}")
+            transcript.finalize_assistant()
+            transcript.add_error(f"Error: {e}")
         finally:
-            self._set_status("")
+            self._set_status("", runtime)
 
         if self._tui is None:
-            self._flush_plain()
+            self._flush_plain(runtime)
 
-        # Persist the messages produced this turn so the session can be resumed.
-        self._persist_current(self._agent.messages[start:])
-        self._print_usage(usage_start)
-        self._print_todos()
+        # Persist the messages produced this turn (main session only).
+        self._persist_current(agent.messages[start:], runtime)
+        self._print_usage(usage_start, runtime)
+        self._print_todos(runtime)
         if interrupted:
-            self._emit_rich("[dim]Press Ctrl+D or type 'exit' to quit.[/dim]")
+            self._emit_to(runtime, "[dim]Press Ctrl+D or type 'exit' to quit.[/dim]")
         if self._tui is not None:
             self._tui.invalidate()
 
@@ -439,26 +627,36 @@ Tips:
         Returns False when the input was rejected (agent still running) so the
         UI can keep the user's draft.
         """
-        if self._task is not None and not self._task.done():
-            self._transcript.add_system(
-                "Agent is still running. Press Ctrl+C to interrupt first."
-            )
-            return False
-        self._task = asyncio.create_task(self._handle_submit(text))
+        runtime = self._sessions.active
+        if runtime.task is not None and not runtime.task.done():
+            command = text.strip().split(None, 1)[0].lower() if text.strip() else ""
+            if command not in ("/switch", "/temps", "/close"):
+                runtime.transcript.add_system(
+                    "Agent is still running. Press Ctrl+C to interrupt first."
+                )
+                return False
+            # Session commands must not replace the running agent task.
+            asyncio.create_task(self._handle_submit(text, runtime))
+            return True
+        runtime.task = asyncio.create_task(self._handle_submit(text, runtime))
         return True
 
-    async def _handle_submit(self, text: str) -> None:
+    async def _handle_submit(
+        self, text: str, runtime: SessionRuntime | None = None
+    ) -> None:
+        target = runtime or self._sessions.active
         try:
-            await self._handle_input(text)
+            await self._handle_input(text, target)
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            self._transcript.add_error(f"Error: {e}")
+            target.transcript.add_error(f"Error: {e}")
 
     def _interrupt_task(self) -> None:
-        """Interrupt the running agent task, if any."""
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
+        """Interrupt the running agent task of the active session, if any."""
+        task = self._sessions.active.task
+        if task is not None and not task.done():
+            task.cancel()
 
     def _request_exit(self) -> None:
         """Request the TUI to exit."""
@@ -466,8 +664,91 @@ Tips:
         if self._tui is not None:
             self._tui.exit()
 
-    async def _handle_input(self, user_input: str) -> None:
+    def _list_temps(self, runtime: SessionRuntime) -> None:
+        if not self._sessions.temps:
+            self._emit_to(runtime, "No temporary sessions.")
+            return
+        active_id = self._sessions.active.id
+        lines = []
+        for tid, temp in self._sessions.temps.items():
+            mark = " *" if tid == active_id else "  "
+            status = "running" if is_busy(temp) else "idle"
+            source = temp.source_id or "main"
+            lines.append(
+                f"{mark}[blue]{tid}[/]  {escape(temp.label)}  "
+                f"[dim]({len(temp.agent.messages)} msgs, {status}, "
+                f"from {escape(source)})[/]"
+            )
+        lines.append("[dim]* = active session[/]")
+        self._emit_to(runtime, "\n".join(lines))
+
+    def _fork_session(self, runtime: SessionRuntime, label: str) -> None:
+        try:
+            forked = self._sessions.fork(label or None)
+        except SessionError as exc:
+            self._emit_to(
+                runtime,
+                f"[{self.COLOR_ERROR}]{escape(str(exc))}[/]",
+                error=True,
+            )
+            return
+        self._mount_active_transcript()
+        inherited = len(forked.agent.messages)
+        source_label = "main" if runtime.kind == "main" else runtime.id
+        self._emit_rich(
+            f"Temporary session [blue]{forked.id}[/] ({escape(forked.label)}) "
+            f"created from {escape(source_label)} with {inherited} context messages. "
+            "Use /switch main to return or /close to discard it."
+        )
+
+    def _switch_session(self, runtime: SessionRuntime, argument: str) -> None:
+        if not argument:
+            self._emit_to(runtime, "Usage: /switch <main|id>")
+            return
+        try:
+            target = self._sessions.switch(argument)
+        except SessionError as exc:
+            self._emit_to(
+                runtime,
+                f"[{self.COLOR_ERROR}]{escape(str(exc))}[/]",
+                error=True,
+            )
+            return
+        self._mount_active_transcript()
+        if target.kind == "main":
+            desc = "main"
+        else:
+            desc = f"{target.id} ({escape(target.label)})"
+        self._emit_rich(f"Switched to session [blue]{desc}[/].")
+
+    async def _close_session(self, runtime: SessionRuntime, argument: str) -> None:
+        target = (argument or runtime.id).strip()
+        try:
+            resolved = self._sessions.resolve(target)
+            closed_id = resolved.id
+            closed_label = resolved.label
+            was_active = resolved.id == self._sessions.active.id
+            new_active = await self._sessions.close(target)
+        except SessionError as exc:
+            self._emit_to(
+                runtime,
+                f"[{self.COLOR_ERROR}]{escape(str(exc))}[/]",
+                error=True,
+            )
+            return
+        if was_active:
+            self._mount_active_transcript()
+        fallback = "main" if new_active.kind == "main" else new_active.id
+        self._emit_rich(
+            f"Closed temporary session [blue]{closed_id}[/] "
+            f"({escape(closed_label)}). Active session: [blue]{fallback}[/]."
+        )
+
+    async def _handle_input(
+        self, user_input: str, runtime: SessionRuntime | None = None
+    ) -> None:
         """Dispatch a single user input line (commands or agent prompt)."""
+        runtime = runtime or self._sessions.active
         user_input = user_input.strip()
         if not user_input:
             return
@@ -485,7 +766,7 @@ Tips:
             return
 
         if user_input.lower() == "pwd":
-            self._emit_rich(f"Current directory: {self._ctx.working_dir}")
+            self._emit_rich(f"Current directory: {runtime.ctx.working_dir}")
             return
 
         if user_input.startswith("/"):
@@ -494,14 +775,48 @@ Tips:
             argument = parts[1].strip() if len(parts) > 1 else ""
 
             if command == "usage":
-                self._print_usage()
+                self._print_usage(runtime=runtime)
                 return
 
             if command == "todos":
-                self._print_todos()
+                self._print_todos(runtime)
+                return
+
+            if command == "temps":
+                self._list_temps(runtime)
+                return
+
+            if command == "fork":
+                self._fork_session(runtime, argument)
+                return
+
+            if command == "switch":
+                self._switch_session(runtime, argument)
+                return
+
+            if command == "close":
+                await self._close_session(runtime, argument)
                 return
 
             if command in ("sessions", "new", "open", "rename", "delete"):
+                if command == "rename" and runtime.kind == "temp":
+                    if not argument:
+                        self._emit_to(runtime, "Usage: /rename <name>")
+                        return
+                    runtime.label = argument[:80]
+                    self._emit_to(
+                        runtime,
+                        f"Renamed temporary session to '{escape(runtime.label)}'.",
+                    )
+                    return
+                if runtime.kind != "main":
+                    self._emit_to(
+                        runtime,
+                        f"[{self.COLOR_ERROR}]Saved sessions belong to the main "
+                        "session. Use /switch main first.[/]",
+                        error=True,
+                    )
+                    return
                 if self._store is None:
                     self._emit_rich(
                         f"[{self.COLOR_ERROR}]Session storage is unavailable.[/]",
@@ -593,10 +908,11 @@ Tips:
             await self._run_agent(
                 message,
                 display=f"/{skill_name} {request}".strip(),
+                runtime=runtime,
             )
             return
 
-        await self._run_agent(user_input)
+        await self._run_agent(user_input, runtime=runtime)
 
     async def _run_plain(self) -> None:
         """Fallback line-based loop for non-TTY stdin/stdout."""
@@ -622,29 +938,33 @@ Tips:
         self._should_exit = False
         self._plain_printed = 0
 
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            await self._run_plain()
-            return
-
-        self._tui = TranscriptUI(
-            self._transcript,
-            on_submit=self._on_submit,
-            on_interrupt=self._interrupt_task,
-            on_exit=self._request_exit,
-            get_status=self._status_text,
-        )
-        self._print_welcome()
-        self._tui.invalidate()
         try:
-            await self._tui.run_async()
-        finally:
-            task = self._task
-            if task is not None and not task.done():
-                task.cancel()
+            if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                await self._run_plain()
+                return
+
+            self._tui = TranscriptUI(
+                self._transcript,
+                on_submit=self._on_submit,
+                on_interrupt=self._interrupt_task,
+                on_exit=self._request_exit,
+                get_status=self._status_text,
+                get_badge=self._session_badge,
+            )
+            self._print_welcome()
+            self._tui.invalidate()
+            with self._redirect_logging_for_tui():
                 try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
+                    await self._tui.run_async()
+                finally:
+                    main_task = self._sessions.main.task
+                    if main_task is not None and not main_task.done():
+                        main_task.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await main_task
+                    await self._sessions.aclose_temps()
+                    self._tui = None
+            self._console.print("[yellow]Goodbye![/yellow]")
+        finally:
+            await self._sessions.aclose_temps()
             self._tui = None
-            self._task = None
-        self._console.print("[yellow]Goodbye![/yellow]")
